@@ -1,6 +1,10 @@
+#[expect(dead_code, reason = "consumed by page assembly, in a later commit")]
+mod config;
+
 use std::io;
 use std::process::ExitCode;
 
+use config::Config;
 use env_logger::Builder;
 use log::LevelFilter;
 use mdbook_renderer::{MDBOOK_VERSION, RenderContext};
@@ -31,6 +35,9 @@ fn run() -> anyhow::Result<()> {
             ctx.version
         );
     }
+
+    let config = Config::from_book(&ctx.config)?;
+    log::debug!("Configuration: {config:#?}");
 
     Ok(())
 }
