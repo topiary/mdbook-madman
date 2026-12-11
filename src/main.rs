@@ -1,5 +1,10 @@
 #[expect(dead_code, reason = "consumed by page assembly, in a later commit")]
 mod config;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the emitter, in a later commit")
+)]
+mod roff;
 
 use std::io;
 use std::process::ExitCode;
