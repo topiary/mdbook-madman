@@ -9,6 +9,7 @@ authors = ["Tweag"]
 [dependencies]
 anyhow = "1.0.105"
 env_logger = "0.11.13"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 log = "0.4.35"
 mdbook-renderer = "0.5"
 nonempty = "0.12.0"
@@ -17,4 +18,5 @@ serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+insta = "1.49.0"
 proptest = "1.12.0"

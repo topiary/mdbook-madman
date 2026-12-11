@@ -100,6 +100,7 @@
             checks = self.checks.${pkgs.stdenv.hostPlatform.system};
 
             packages = with pkgs; [
+              cargo-insta
               cargo-nextest
               rust-analyzer
 

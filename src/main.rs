@@ -2,7 +2,12 @@
 mod config;
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "used by the emitter, in a later commit")
+    expect(dead_code, reason = "used by page assembly, in a later commit")
+)]
+mod man;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by page assembly, in a later commit")
 )]
 mod roff;
 
