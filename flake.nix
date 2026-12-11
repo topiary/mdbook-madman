@@ -49,7 +49,12 @@
     in
     {
       packages = forAllSystems (
-        { craneLib, commonArgs, cargoArtifacts, ... }:
+        {
+          craneLib,
+          commonArgs,
+          cargoArtifacts,
+          ...
+        }:
         rec {
           mdbook-madman = craneLib.buildPackage (
             commonArgs
@@ -84,14 +89,7 @@
 
           fmt = craneLib.cargoFmt { inherit (commonArgs) src; };
 
-          nextest = craneLib.cargoNextest (
-            commonArgs
-            // {
-              inherit cargoArtifacts;
-              # Until there are tests, an empty suite shouldn't fail the check
-              cargoNextestExtraArgs = "--no-tests=warn";
-            }
-          );
+          nextest = craneLib.cargoNextest (commonArgs // { inherit cargoArtifacts; });
         }
       );
 
