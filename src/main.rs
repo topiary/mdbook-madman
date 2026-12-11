@@ -46,7 +46,7 @@ fn run() -> anyhow::Result<()> {
     let config = Config::from_book(&ctx.config)?;
     log::debug!("Configuration: {config:#?}");
 
-    let options = lower::Options::from_book(&ctx.config);
+    let options = lower::Options::new(&ctx.config, &config);
     let date = build_date(
         env::var("SOURCE_DATE_EPOCH").ok().as_deref(),
         Timestamp::now(),

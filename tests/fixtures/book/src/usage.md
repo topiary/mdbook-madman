@@ -17,7 +17,7 @@ like this.
 
 A backslash \\ and a [relative link](configuration.md) or an
 [absolute one](https://example.com) keep only their text.
-Images, like ![this one](logo.png), are dropped.
+Images, like ![this one](logo.png), are described by their alt text.
 
 ### Options
 

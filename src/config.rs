@@ -33,6 +33,10 @@ pub struct Config {
     /// Left footer of every page (the fourth argument of `.TH`)
     pub source: Option<String>,
 
+    /// Whether images are described by their alt text, since they can't be
+    /// shown, or omitted entirely
+    pub describe_images: bool,
+
     pub pages: NonEmpty<Page>,
 }
 
@@ -209,6 +213,7 @@ impl Config {
         Ok(Self {
             manual: raw.manual,
             source: raw.source,
+            describe_images: raw.describe_images.unwrap_or(true),
             pages,
         })
     }
@@ -322,9 +327,11 @@ fn parse_source(source: &str) -> Result<SourceRef, PageProblem> {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 struct RawConfig {
     manual: Option<String>,
     source: Option<String>,
+    describe_images: Option<bool>,
 
     #[serde(default)]
     page: Vec<RawPage>,
@@ -489,6 +496,7 @@ mod tests {
 
         assert_eq!(config.manual, None);
         assert_eq!(config.source, None);
+        assert!(config.describe_images);
         assert_eq!(
             config.pages,
             nonempty![Page {
@@ -519,6 +527,12 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.manual.as_deref(), Some("Topiary Manual"));
+    }
+
+    #[test]
+    fn images_can_be_omitted() {
+        let config = parse("[output.madman]\ndescribe-images = false").unwrap();
+        assert!(!config.describe_images);
     }
 
     #[test]

@@ -18,7 +18,8 @@ use mdbook_markdown::pulldown_cmark::{Event, Tag, TagEnd};
 use mdbook_markdown::{MarkdownOptions, new_cmark_parser};
 use mdbook_renderer::config::Config as BookConfig;
 
-use crate::man::{Block, Inline, List, ListItem, ListKind, Task};
+use crate::config::Config;
+use crate::man::{Block, Inline, List, ListItem, ListKind, Task, image_description};
 use ids::IdGenerator;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,17 +49,20 @@ pub struct Options {
 
     /// Line prefixes, by language, that hide lines in code blocks
     pub hidelines: HashMap<String, String>,
+
+    pub describe_images: bool,
 }
 
 impl Options {
-    pub fn from_book(config: &BookConfig) -> Self {
-        let html = config.html_config().unwrap_or_default();
+    pub fn new(book: &BookConfig, config: &Config) -> Self {
+        let html = book.html_config().unwrap_or_default();
 
         Self {
             smart_punctuation: html.smart_punctuation,
             definition_lists: html.definition_lists,
             admonitions: html.admonitions,
             hidelines: html.code.hidelines,
+            describe_images: config.describe_images,
         }
     }
 
@@ -151,11 +155,11 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
             }
 
             Tag::Heading { level, id, .. } => {
-                let text = plain_text(&self.inlines(TagEnd::Heading(level)));
+                let inlines = self.inlines(TagEnd::Heading(level));
                 return Some(Node::Heading(Heading {
                     level: level as u8,
-                    id: self.ids.heading(id.as_deref(), &text),
-                    text,
+                    id: self.ids.heading(id.as_deref(), &id_text(&inlines)),
+                    text: display_text(&inlines),
                 }));
             }
 
@@ -269,8 +273,13 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
             }
 
             Event::Start(Tag::Image { dest_url, .. }) => {
-                log::debug!("Skipping image {dest_url}");
-                self.skip(TagEnd::Image);
+                // Alt text is plain, as in HTML's alt attribute
+                let alt = id_text(&self.inlines(TagEnd::Image));
+                if self.options.describe_images {
+                    out.push(Inline::Image { alt });
+                } else {
+                    log::debug!("Omitting image {dest_url}");
+                }
             }
 
             Event::Start(tag) => {
@@ -314,7 +323,7 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
                 Event::End(TagEnd::DefinitionList) => break,
                 Event::Start(Tag::DefinitionList) => self.skip_definition_list(),
                 Event::Start(Tag::DefinitionListTitle) => {
-                    let text = plain_text(&self.inlines(TagEnd::DefinitionListTitle));
+                    let text = id_text(&self.inlines(TagEnd::DefinitionListTitle));
                     self.ids.generate(&text);
                 }
                 _ => {}
@@ -348,17 +357,29 @@ fn push_text(out: &mut Vec<Inline>, text: &str) {
     }
 }
 
-/// The text content of inlines, as mdBook uses for heading ids
-fn plain_text(inlines: &[Inline]) -> String {
+/// The text content of inlines, as mdBook uses for heading ids. Images
+/// contribute nothing: in HTML, their alt text is an attribute, not content.
+fn id_text(inlines: &[Inline]) -> String {
+    flatten(inlines, &|_| String::new())
+}
+
+/// The text of inlines for display, where formatting can't be shown (e.g. in
+/// a section heading)
+fn display_text(inlines: &[Inline]) -> String {
+    flatten(inlines, &image_description)
+}
+
+fn flatten(inlines: &[Inline], image: &dyn Fn(&str) -> String) -> String {
     let mut text = String::new();
 
     for inline in inlines {
         match inline {
             Inline::Text(t) | Inline::Code(t) => text.push_str(t),
             Inline::Emphasis(children) | Inline::Strong(children) => {
-                text.push_str(&plain_text(children))
+                text.push_str(&flatten(children, image))
             }
             Inline::SoftBreak | Inline::HardBreak => text.push(' '),
+            Inline::Image { alt } => text.push_str(&image(alt)),
         }
     }
 
@@ -369,8 +390,13 @@ fn plain_text(inlines: &[Inline]) -> String {
 mod tests {
     use super::*;
 
+    fn default_options() -> Options {
+        let book = BookConfig::default();
+        Options::new(&book, &Config::from_book(&book).unwrap())
+    }
+
     fn lower_default(content: &str) -> Vec<Node> {
-        lower(content, &Options::from_book(&BookConfig::default()))
+        lower(content, &default_options())
     }
 
     fn heading(level: u8, id: &str, text: &str) -> Node {
@@ -410,7 +436,7 @@ mod tests {
         .parse()
         .unwrap();
 
-        let options = Options::from_book(&config);
+        let options = Options::new(&config, &Config::from_book(&config).unwrap());
         assert!(!options.smart_punctuation);
         assert!(!options.definition_lists);
         assert!(options.admonitions);
@@ -506,10 +532,50 @@ mod tests {
     }
 
     #[test]
-    fn images_and_html_are_dropped() {
+    fn html_is_dropped() {
         assert_eq!(
-            lower_default("<!-- comment -->\n\n![alt text](img.png)\n\na <b>b</b> ![alt](i.png) c"),
-            vec![block(para(vec![text("a b  c")]))]
+            lower_default("<!-- comment -->\n\na <b>b</b> c"),
+            vec![block(para(vec![text("a b c")]))]
+        );
+    }
+
+    #[test]
+    fn images_are_described_by_plain_alt_text() {
+        assert_eq!(
+            lower_default("a ![*bold* alt](i.png) ![](j.png)"),
+            vec![block(para(vec![
+                text("a "),
+                Inline::Image {
+                    alt: "bold alt".into()
+                },
+                text(" "),
+                Inline::Image { alt: String::new() },
+            ]))]
+        );
+    }
+
+    #[test]
+    fn images_can_be_omitted() {
+        let options = Options {
+            describe_images: false,
+            ..default_options()
+        };
+
+        assert_eq!(
+            lower("![alt](i.png)\n\na ![alt](i.png) b", &options),
+            vec![block(para(vec![text("a  b")]))]
+        );
+    }
+
+    #[test]
+    fn images_in_headings_are_described_but_not_in_ids() {
+        // Checked against the ids in mdBook 0.5.4's HTML output
+        assert_eq!(
+            lower_default("# Logo ![the logo](l.png)\n\n# ![x](y.png) Badge *b* ![](z.png) end"),
+            vec![
+                heading(1, "logo", "Logo [image: the logo]"),
+                heading(1, "badge-b--end", "[image: x] Badge b [image] end"),
+            ]
         );
     }
 

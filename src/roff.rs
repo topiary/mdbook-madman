@@ -2,7 +2,9 @@
 
 pub mod escape;
 
-use crate::man::{Block, Document, Inline, List, ListItem, ListKind, Section, Task, Title};
+use crate::man::{
+    Block, Document, Inline, List, ListItem, ListKind, Section, Task, Title, image_description,
+};
 
 /// Indentation of quotes and code blocks, in ens
 const BLOCK_INDENT: &str = "4";
@@ -220,6 +222,8 @@ impl Writer {
                 Inline::SoftBreak => self.out.push('\n'),
 
                 Inline::HardBreak => self.request("br", &[]),
+
+                Inline::Image { alt } => self.out.push_str(&escape::text(&image_description(alt))),
             }
         }
     }
@@ -405,6 +409,16 @@ mod tests {
             ]),
             text(" f"),
         ])]), @r"a \fIb \f(BIc\fI d \f(BI\-\-e\fI\fR f");
+    }
+
+    #[test]
+    fn images_are_described() {
+        assert_snapshot!(body(vec![para(vec![
+            text("See "),
+            Inline::Image { alt: "the logo".into() },
+            text(" or "),
+            Inline::Image { alt: String::new() },
+        ])]), @"See [image: the logo] or [image]");
     }
 
     #[test]

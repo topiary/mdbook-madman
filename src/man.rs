@@ -102,4 +102,18 @@ pub enum Inline {
 
     /// A forced line break
     HardBreak,
+
+    /// An image, which can only be described
+    Image {
+        alt: String,
+    },
+}
+
+/// How an image is described, by its alternative text
+pub fn image_description(alt: &str) -> String {
+    if alt.trim().is_empty() {
+        "[image]".to_string()
+    } else {
+        format!("[image: {}]", alt.trim())
+    }
 }

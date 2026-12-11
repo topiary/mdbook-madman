@@ -309,7 +309,7 @@ mod tests {
         let config =
             Config::from_book(&mdbook_renderer::config::Config::from_str(book_toml).unwrap())
                 .unwrap();
-        let options = lower::Options::from_book(&Default::default());
+        let options = lower::Options::new(&Default::default(), &config);
         assemble(&config, book, &options, None).map(|mut pages| pages.remove(0).document.sections)
     }
 
@@ -355,7 +355,7 @@ mod tests {
         let pages = assemble(
             &config,
             &Book::new(),
-            &lower::Options::from_book(&Default::default()),
+            &lower::Options::new(&Default::default(), &config),
             Some(date),
         )
         .unwrap();
