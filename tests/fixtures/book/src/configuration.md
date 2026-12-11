@@ -20,3 +20,10 @@ let config = fixture::Config::load()?;
 
 > [!NOTE]
 > Admonitions are indented too.
+
+## Settings
+
+| Setting   | Default | Description                                                              |
+|:----------|:-------:|:-------------------------------------------------------------------------|
+| `verbose` | `false` | Whether to say more, in a cell long enough that it has to wrap somewhere |
+| `colour`  |         | *Unset*, so no colour                                                    |

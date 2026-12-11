@@ -3,12 +3,19 @@
 pub mod escape;
 
 use crate::man::{
-    Block, Definition, Document, Inline, List, ListItem, ListKind, Section, Task, Title,
-    image_description,
+    Alignment, Block, Cell, Definition, Document, Inline, List, ListItem, ListKind, Section, Table,
+    Task, Title, image_description,
 };
 
 /// Indentation of quotes and code blocks, in ens
 const BLOCK_INDENT: &str = "4";
+
+/// The width that a table's columns should fit within to be rendered at
+/// their natural widths: an 80 column terminal, less indentation and margin
+const TABLE_WIDTH: usize = 70;
+
+/// The space tbl puts between columns, by default
+const TABLE_GAP: usize = 3;
 
 pub fn render(document: &Document) -> String {
     let mut writer = Writer::default();
@@ -28,12 +35,18 @@ pub fn render(document: &Document) -> String {
         writer.section(section);
     }
 
+    // man(1) runs the preprocessors named on the first line
+    if writer.uses_tbl {
+        writer.out.insert_str(0, "'\\\" t\n");
+    }
+
     writer.out
 }
 
 #[derive(Debug, Default)]
 struct Writer {
     out: String,
+    uses_tbl: bool,
 }
 
 impl Writer {
@@ -132,6 +145,11 @@ impl Writer {
             Block::List(list) => self.list(list),
             Block::DefinitionList(definitions) => self.definition_list(definitions),
 
+            Block::Table(table) => {
+                paragraph_break(self);
+                self.table(table);
+            }
+
             Block::Code(code) => {
                 paragraph_break(self);
                 self.request("RS", &[BLOCK_INDENT]);
@@ -179,6 +197,101 @@ impl Writer {
             // Without an argument, .RS aligns with the .TP body
             self.tagged_body(&definition.body, &[]);
         }
+    }
+
+    /// Columns are sized by tbl to fit their content, unless they would be
+    /// too wide; then the widest expand to fill the line and wrap within it,
+    /// adapting to the reader's terminal
+    fn table(&mut self, table: &Table) {
+        self.uses_tbl = true;
+
+        let widths: Vec<usize> = (0..table.columns.len())
+            .map(|column| {
+                std::iter::once(&table.header)
+                    .chain(&table.rows)
+                    .map(|row| row.get(column).map_or(0, |cell| display_width(cell)))
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+
+        let gaps = TABLE_GAP * table.columns.len().saturating_sub(1);
+        let wide = wide_columns(&widths, TABLE_WIDTH.saturating_sub(gaps));
+
+        let format: Vec<String> = table
+            .columns
+            .iter()
+            .zip(&wide)
+            .map(|(alignment, &wide)| {
+                let key = match alignment {
+                    Alignment::Left => "l",
+                    Alignment::Centre => "c",
+                    Alignment::Right => "r",
+                };
+                if wide {
+                    format!("{key}x")
+                } else {
+                    key.to_string()
+                }
+            })
+            .collect();
+
+        self.request("TS", &[]);
+        self.line(&format!("{}.", format.join(" ")));
+
+        // Bold as the base style, so that fonts within header cells restore
+        // to bold rather than roman
+        let bold = Style {
+            bold: true,
+            italic: false,
+        };
+        self.table_row(&table.header, bold, &wide);
+        self.line("_");
+
+        for row in &table.rows {
+            self.table_row(row, Style::default(), &wide);
+        }
+
+        self.request("TE", &[]);
+    }
+
+    fn table_row(&mut self, cells: &[Cell], style: Style, wide: &[bool]) {
+        let entries: Vec<String> = cells
+            .iter()
+            .zip(wide)
+            .map(|(cell, &wide)| {
+                if cell.is_empty() {
+                    return String::new();
+                }
+
+                let mut writer = Writer::default();
+                let restyled = style != Style::default();
+                if restyled {
+                    writer.out.push_str(style.font());
+                }
+                writer.inlines(cell, style);
+                if restyled {
+                    writer.out.push_str(Style::default().font());
+                }
+
+                // Tabs separate entries, and an entry is a single line
+                let content = writer.out.replace(['\t', '\n'], " ");
+
+                if wide {
+                    // Text blocks wrap; one ends at a line starting with T}
+                    let guard = if content.starts_with("T}") { "\\&" } else { "" };
+                    format!("T{{\n{guard}{content}\nT}}")
+                } else {
+                    // A plain entry mustn't look like a text block or a rule
+                    let ambiguous = content.starts_with("T{")
+                        || matches!(content.as_str(), "_" | "=" | "\\_" | "\\^");
+                    let guard = if ambiguous { "\\&" } else { "" };
+                    format!("{guard}{content}")
+                }
+            })
+            .collect();
+
+        self.line(&entries.join("\t"));
     }
 
     /// The body of a tagged paragraph (.IP or .TP). A leading paragraph shares
@@ -255,7 +368,7 @@ impl Writer {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Style {
     bold: bool,
     italic: bool,
@@ -314,6 +427,48 @@ impl Tag {
             roff: format!("\"{roff}\""),
             width,
         }
+    }
+}
+
+/// A cell's width in characters, as rendered
+fn display_width(cell: &[Inline]) -> usize {
+    cell.iter()
+        .map(|inline| match inline {
+            Inline::Text(text) | Inline::Code(text) => text.chars().count(),
+            Inline::Emphasis(children) | Inline::Strong(children) => display_width(children),
+            Inline::SoftBreak | Inline::HardBreak => 1,
+            Inline::Image { alt } => image_description(alt).chars().count(),
+        })
+        .sum()
+}
+
+/// Which columns can't have their natural width within the available width.
+/// Space is shared fairly: columns narrower than an equal share of what
+/// remains get their natural width, until the rest are all too wide.
+fn wide_columns(widths: &[usize], available: usize) -> Vec<bool> {
+    let mut wide = vec![false; widths.len()];
+    if widths.iter().sum::<usize>() <= available {
+        return wide;
+    }
+
+    let mut remaining: Vec<usize> = (0..widths.len()).collect();
+    let mut space = available;
+
+    loop {
+        let share = space / remaining.len().max(1);
+        let (narrow, rest): (Vec<usize>, Vec<usize>) = remaining
+            .iter()
+            .partition(|&&column| widths[column] <= share);
+
+        if narrow.is_empty() {
+            for column in rest {
+                wide[column] = true;
+            }
+            return wide;
+        }
+
+        space = space.saturating_sub(narrow.iter().map(|&column| widths[column]).sum());
+        remaining = rest;
     }
 }
 
@@ -582,6 +737,95 @@ mod tests {
         .RE
         .RE
         ");
+    }
+
+    #[test]
+    fn tables() {
+        let rendered = render(&document(vec![section(
+            "body",
+            vec![
+                para(vec![text("Before.")]),
+                Block::Table(Table {
+                    columns: vec![Alignment::Left, Alignment::Centre, Alignment::Right],
+                    header: vec![
+                        vec![text("Key")],
+                        vec![text("Default "), Inline::Code("x".into())],
+                        vec![],
+                    ],
+                    rows: vec![
+                        vec![
+                            vec![Inline::Code("--a".into())],
+                            vec![Inline::Emphasis(vec![text("1")])],
+                            vec![text("T} is literal")],
+                        ],
+                        vec![vec![text("T{")], vec![], vec![text("_")]],
+                    ],
+                }),
+            ],
+        )]));
+
+        assert!(rendered.starts_with("'\\\" t\n.\\\" Generated by mdbook-madman\n"));
+        assert_snapshot!(rendered.split_once(".SH \"BODY\"\n").unwrap().1.replace('\t', "<TAB>"), @r#"
+        Before.
+        .PP
+        .TS
+        l c r.
+        \fBKey\fR<TAB>\fBDefault \fBx\fB\fR<TAB>
+        _
+        \fB\-\-a\fR<TAB>\fI1\fR<TAB>T} is literal
+        \&T{<TAB><TAB>\&_
+        .TE
+        "#);
+    }
+
+    #[test]
+    fn wide_columns_wrap_in_text_blocks() {
+        let long = "word ".repeat(20);
+        let table = Table {
+            columns: vec![Alignment::Left, Alignment::Left],
+            header: vec![vec![text("Key")], vec![text("Description")]],
+            rows: vec![
+                vec![vec![text("a")], vec![text(long.trim())]],
+                vec![vec![text("b")], vec![text("T} short")]],
+            ],
+        };
+
+        assert_snapshot!(body(vec![Block::Table(table)]).replace('\t', "<TAB>"), @r"
+        .TS
+        l lx.
+        \fBKey\fR<TAB>T{
+        \fBDescription\fR
+        T}
+        _
+        a<TAB>T{
+        word word word word word word word word word word word word word word word word word word word word
+        T}
+        b<TAB>T{
+        \&T} short
+        T}
+        .TE
+        ");
+    }
+
+    #[test]
+    fn columns_share_space_fairly() {
+        // Everything fits
+        assert_eq!(wide_columns(&[10, 20, 30], 60), [false, false, false]);
+        // Only the long column is too wide
+        assert_eq!(wide_columns(&[10, 10, 100], 60), [false, false, true]);
+        // Two long columns share what the short one leaves
+        assert_eq!(wide_columns(&[5, 40, 50], 60), [false, true, true]);
+        // Setting a narrow column aside grows the others' share, from 20 to
+        // 25 here, so that 22 then fits
+        assert_eq!(wide_columns(&[10, 22, 100], 60), [false, false, true]);
+        // When no column fits an equal share, all of them expand
+        assert_eq!(wide_columns(&[25, 100, 100], 60), [true, true, true]);
+        assert_eq!(wide_columns(&[100, 100], 60), [true, true]);
+    }
+
+    #[test]
+    fn tbl_preamble_only_when_needed() {
+        assert!(!render(&document(vec![])).contains("'\\\" t"));
     }
 
     #[test]

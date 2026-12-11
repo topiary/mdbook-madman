@@ -14,12 +14,15 @@ mod ids;
 use std::collections::HashMap;
 use std::iter::Peekable;
 
-use mdbook_markdown::pulldown_cmark::{Event, Tag, TagEnd};
+use mdbook_markdown::pulldown_cmark::{self, Event, Tag, TagEnd};
 use mdbook_markdown::{MarkdownOptions, new_cmark_parser};
 use mdbook_renderer::config::Config as BookConfig;
 
 use crate::config::Config;
-use crate::man::{Block, Definition, Inline, List, ListItem, ListKind, Task, image_description};
+use crate::man::{
+    Alignment, Block, Cell, Definition, Inline, List, ListItem, ListKind, Table, Task,
+    image_description,
+};
 use ids::IdGenerator;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,11 +184,7 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
 
             Tag::DefinitionList => Block::DefinitionList(self.definition_list()),
 
-            Tag::Table(_) => {
-                log::warn!("Skipping table: not yet supported");
-                self.skip(TagEnd::Table);
-                return None;
-            }
+            Tag::Table(alignments) => Block::Table(self.table(alignments)),
 
             Tag::FootnoteDefinition(_) => {
                 log::warn!("Skipping footnote definition: not yet supported");
@@ -309,6 +308,51 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
                 _ => {}
             }
         }
+    }
+
+    /// pulldown-cmark pads or truncates every row to the header's width, so
+    /// each has one cell per column
+    fn table(&mut self, alignments: Vec<pulldown_cmark::Alignment>) -> Table {
+        let mut header = Vec::new();
+        let mut rows = Vec::new();
+
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::End(TagEnd::Table) => break,
+                Event::Start(Tag::TableHead) => header = self.table_cells(TagEnd::TableHead),
+                Event::Start(Tag::TableRow) => rows.push(self.table_cells(TagEnd::TableRow)),
+                _ => {}
+            }
+        }
+
+        Table {
+            columns: alignments
+                .into_iter()
+                .map(|alignment| match alignment {
+                    pulldown_cmark::Alignment::Center => Alignment::Centre,
+                    pulldown_cmark::Alignment::Right => Alignment::Right,
+                    pulldown_cmark::Alignment::Left | pulldown_cmark::Alignment::None => {
+                        Alignment::Left
+                    }
+                })
+                .collect(),
+            header,
+            rows,
+        }
+    }
+
+    fn table_cells(&mut self, end: TagEnd) -> Vec<Cell> {
+        let mut cells = Vec::new();
+
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::End(tag) if tag == end => break,
+                Event::Start(Tag::TableCell) => cells.push(self.inlines(TagEnd::TableCell)),
+                _ => {}
+            }
+        }
+
+        cells
     }
 
     fn definition_list(&mut self) -> Vec<Definition> {
@@ -714,9 +758,29 @@ mod tests {
     }
 
     #[test]
+    fn tables() {
+        assert_eq!(
+            lower_default("| Key | Value | |\n|:--|:-:|--:|\n| `a` | *1* |\n| b | 2 | 3 | 4 |"),
+            vec![block(Block::Table(Table {
+                columns: vec![Alignment::Left, Alignment::Centre, Alignment::Right],
+                header: vec![vec![text("Key")], vec![text("Value")], vec![]],
+                rows: vec![
+                    // Short rows are padded and long rows truncated
+                    vec![
+                        vec![Inline::Code("a".into())],
+                        vec![Inline::Emphasis(vec![text("1")])],
+                        vec![],
+                    ],
+                    vec![vec![text("b")], vec![text("2")], vec![text("3")]],
+                ],
+            }))]
+        );
+    }
+
+    #[test]
     fn unsupported_blocks_are_skipped() {
         assert_eq!(
-            lower_default("| a |\n|---|\n| b |\n\nText[^1]\n\n[^1]: Note\n\n---\n\nEnd"),
+            lower_default("Text[^1]\n\n[^1]: Note\n\n---\n\nEnd"),
             vec![
                 block(para(vec![text("Text")])),
                 block(para(vec![text("End")])),

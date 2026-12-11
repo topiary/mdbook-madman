@@ -60,6 +60,8 @@ pub enum Block {
     /// Terms and their definitions, as in a list of command line options
     DefinitionList(Vec<Definition>),
 
+    Table(Table),
+
     /// Verbatim text, without a trailing newline
     Code(String),
 
@@ -92,6 +94,23 @@ pub struct Definition {
 
     /// The blocks of all the term's definitions, in order
     pub body: Vec<Block>,
+}
+
+/// A table, in which every row has one cell per column
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Table {
+    pub columns: Vec<Alignment>,
+    pub header: Vec<Cell>,
+    pub rows: Vec<Vec<Cell>>,
+}
+
+pub type Cell = Vec<Inline>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alignment {
+    Left,
+    Centre,
+    Right,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -129,7 +129,7 @@
                   # Style notes, such as overlong source lines, are tolerated
                   mandoc -Tlint -Wwarning "$page"
 
-                  groff -man -ww -Tutf8 -z "$page" 2> groff.log
+                  groff -t -man -ww -Tutf8 -z "$page" 2> groff.log
                   if [ -s groff.log ]; then
                     cat groff.log >&2
                     exit 1
