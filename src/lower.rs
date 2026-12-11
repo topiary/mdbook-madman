@@ -1,0 +1,599 @@
+//! Lowering a chapter's Markdown into the manpage document model
+//!
+//! A chapter becomes a flat sequence of top-level headings and blocks. The
+//! headings aren't nested into sections here, because how they map to `.SH`
+//! and `.SS` depends on how the chapter is used in a page.
+//!
+//! Markdown that has no manpage equivalent is dropped. Logging that is the one
+//! effect permitted here: threading diagnostics out as values would complicate
+//! every function for no gain in testability.
+
+mod code;
+mod ids;
+
+use std::collections::HashMap;
+use std::iter::Peekable;
+
+use mdbook_markdown::pulldown_cmark::{Event, Tag, TagEnd};
+use mdbook_markdown::{MarkdownOptions, new_cmark_parser};
+use mdbook_renderer::config::Config as BookConfig;
+
+use crate::man::{Block, Inline, List, ListItem, ListKind, Task};
+use ids::IdGenerator;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Node {
+    Heading(Heading),
+    Block(Block),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heading {
+    /// From 1 to 6
+    pub level: u8,
+
+    /// The id mdBook gives the heading in HTML, to which fragments refer
+    pub id: String,
+
+    pub text: String,
+}
+
+/// The Markdown dialect and code options. These follow the HTML renderer's
+/// configuration, so that a chapter means the same in both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub smart_punctuation: bool,
+    pub definition_lists: bool,
+    pub admonitions: bool,
+
+    /// Line prefixes, by language, that hide lines in code blocks
+    pub hidelines: HashMap<String, String>,
+}
+
+impl Options {
+    pub fn from_book(config: &BookConfig) -> Self {
+        let html = config.html_config().unwrap_or_default();
+
+        Self {
+            smart_punctuation: html.smart_punctuation,
+            definition_lists: html.definition_lists,
+            admonitions: html.admonitions,
+            hidelines: html.code.hidelines,
+        }
+    }
+
+    fn markdown(&self) -> MarkdownOptions {
+        let mut options = MarkdownOptions::default();
+        options.smart_punctuation = self.smart_punctuation;
+        options.definition_lists = self.definition_lists;
+        options.admonitions = self.admonitions;
+        options
+    }
+}
+
+pub fn lower(content: &str, options: &Options) -> Vec<Node> {
+    let mut lowerer = Lowerer {
+        events: new_cmark_parser(content, &options.markdown()).peekable(),
+        ids: IdGenerator::default(),
+        options,
+        task: None,
+    };
+
+    lowerer.nodes(None)
+}
+
+/// A recursive descent over pulldown-cmark's event stream, where each method
+/// consumes events up to and including the end of the construct it handles
+struct Lowerer<'a, 'o, I: Iterator<Item = Event<'a>>> {
+    events: Peekable<I>,
+    ids: IdGenerator,
+    options: &'o Options,
+
+    /// A task list marker, seen in a list item's content, for the item to claim
+    task: Option<Task>,
+}
+
+impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
+    /// Nodes up to the given end tag, or the end of input
+    fn nodes(&mut self, end: Option<TagEnd>) -> Vec<Node> {
+        let mut nodes = Vec::new();
+
+        // Inline content outside a paragraph, as in tight list items
+        let mut run = Vec::new();
+        let flush = |run: &mut Vec<Inline>, nodes: &mut Vec<Node>| {
+            if !run.is_empty() {
+                nodes.push(Node::Block(Block::Paragraph(std::mem::take(run))));
+            }
+        };
+
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::End(tag) if Some(tag) == end => break,
+
+                Event::Start(tag) if is_block(&tag) => {
+                    flush(&mut run, &mut nodes);
+                    nodes.extend(self.block(tag));
+                }
+
+                Event::Rule => {
+                    flush(&mut run, &mut nodes);
+                    log::debug!("Skipping horizontal rule");
+                }
+
+                event => self.inline(event, &mut run),
+            }
+        }
+
+        flush(&mut run, &mut nodes);
+        nodes
+    }
+
+    /// Blocks within a container, where headings can't be structural
+    fn blocks(&mut self, end: TagEnd) -> Vec<Block> {
+        self.nodes(Some(end))
+            .into_iter()
+            .map(|node| match node {
+                Node::Heading(heading) => Block::LeadIn(heading.text),
+                Node::Block(block) => block,
+            })
+            .collect()
+    }
+
+    fn block(&mut self, tag: Tag<'a>) -> Option<Node> {
+        let block = match tag {
+            Tag::Paragraph => {
+                let inlines = self.inlines(TagEnd::Paragraph);
+                // e.g. a paragraph that only contained an image
+                if inlines.is_empty() {
+                    return None;
+                }
+                Block::Paragraph(inlines)
+            }
+
+            Tag::Heading { level, id, .. } => {
+                let text = plain_text(&self.inlines(TagEnd::Heading(level)));
+                return Some(Node::Heading(Heading {
+                    level: level as u8,
+                    id: self.ids.heading(id.as_deref(), &text),
+                    text,
+                }));
+            }
+
+            Tag::BlockQuote(kind) => Block::Quote(self.blocks(TagEnd::BlockQuote(kind))),
+
+            Tag::CodeBlock(kind) => {
+                let mut text = String::new();
+                for event in self.events.by_ref() {
+                    match event {
+                        Event::Text(chunk) => text.push_str(&chunk),
+                        Event::End(TagEnd::CodeBlock) => break,
+                        _ => {}
+                    }
+                }
+                Block::Code(code::visible(&kind, &text, &self.options.hidelines))
+            }
+
+            Tag::List(start) => Block::List(self.list(start)),
+
+            Tag::DefinitionList => {
+                log::warn!("Skipping definition list: not yet supported");
+                self.skip_definition_list();
+                return None;
+            }
+
+            Tag::Table(_) => {
+                log::warn!("Skipping table: not yet supported");
+                self.skip(TagEnd::Table);
+                return None;
+            }
+
+            Tag::FootnoteDefinition(_) => {
+                log::warn!("Skipping footnote definition: not yet supported");
+                self.skip(TagEnd::FootnoteDefinition);
+                return None;
+            }
+
+            // HTML is meaningless in a manpage, and often just comments
+            tag => {
+                log::debug!("Skipping {tag:?}");
+                self.skip(tag.to_end());
+                return None;
+            }
+        };
+
+        Some(Node::Block(block))
+    }
+
+    fn list(&mut self, start: Option<u64>) -> List {
+        let mut items = Vec::new();
+
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::Start(Tag::Item) => {
+                    let blocks = self.blocks(TagEnd::Item);
+                    items.push(ListItem {
+                        task: self.task.take(),
+                        blocks,
+                    });
+                }
+                Event::End(TagEnd::List(_)) => break,
+                _ => {}
+            }
+        }
+
+        List {
+            kind: start.map_or(ListKind::Bullet, |start| ListKind::Ordered { start }),
+            items,
+        }
+    }
+
+    /// Inline content up to the given end tag
+    fn inlines(&mut self, end: TagEnd) -> Vec<Inline> {
+        let mut inlines = Vec::new();
+
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::End(tag) if tag == end => break,
+                event => self.inline(event, &mut inlines),
+            }
+        }
+
+        inlines
+    }
+
+    fn inline(&mut self, event: Event<'a>, out: &mut Vec<Inline>) {
+        match event {
+            Event::Text(text) | Event::InlineMath(text) | Event::DisplayMath(text) => {
+                push_text(out, &text)
+            }
+
+            Event::Code(code) => out.push(Inline::Code(code.into_string())),
+            Event::SoftBreak => out.push(Inline::SoftBreak),
+            Event::HardBreak => out.push(Inline::HardBreak),
+
+            Event::Start(Tag::Emphasis) => {
+                out.push(Inline::Emphasis(self.inlines(TagEnd::Emphasis)))
+            }
+            Event::Start(Tag::Strong) => out.push(Inline::Strong(self.inlines(TagEnd::Strong))),
+
+            // Formatting without a manpage equivalent keeps its content
+            Event::Start(
+                tag @ (Tag::Strikethrough | Tag::Superscript | Tag::Subscript | Tag::Link { .. }),
+            ) => {
+                for inline in self.inlines(tag.to_end()) {
+                    match inline {
+                        Inline::Text(text) => push_text(out, &text),
+                        inline => out.push(inline),
+                    }
+                }
+            }
+
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                log::debug!("Skipping image {dest_url}");
+                self.skip(TagEnd::Image);
+            }
+
+            Event::Start(tag) => {
+                log::debug!("Skipping {tag:?}");
+                self.skip(tag.to_end());
+            }
+
+            Event::TaskListMarker(done) => {
+                self.task = Some(if done { Task::Done } else { Task::Todo });
+            }
+
+            Event::FootnoteReference(label) => {
+                log::warn!("Skipping footnote reference [^{label}]: not yet supported");
+            }
+
+            Event::InlineHtml(_) | Event::Html(_) => log::debug!("Skipping inline HTML"),
+
+            Event::End(_) | Event::Rule => {}
+        }
+    }
+
+    /// Consume events up to and including the given end tag
+    fn skip(&mut self, end: TagEnd) {
+        let mut depth = 0usize;
+
+        for event in self.events.by_ref() {
+            match event {
+                Event::Start(_) => depth += 1,
+                Event::End(tag) if depth == 0 && tag == end => break,
+                Event::End(_) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+
+    /// Definition list terms get ids in mdBook, which affect the numbering of
+    /// duplicate heading ids, so they must be accounted for even when skipped
+    fn skip_definition_list(&mut self) {
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::End(TagEnd::DefinitionList) => break,
+                Event::Start(Tag::DefinitionList) => self.skip_definition_list(),
+                Event::Start(Tag::DefinitionListTitle) => {
+                    let text = plain_text(&self.inlines(TagEnd::DefinitionListTitle));
+                    self.ids.generate(&text);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn is_block(tag: &Tag) -> bool {
+    matches!(
+        tag,
+        Tag::Paragraph
+            | Tag::Heading { .. }
+            | Tag::BlockQuote(_)
+            | Tag::CodeBlock(_)
+            | Tag::HtmlBlock
+            | Tag::List(_)
+            | Tag::FootnoteDefinition(_)
+            | Tag::DefinitionList
+            | Tag::Table(_)
+            | Tag::MetadataBlock(_)
+    )
+}
+
+/// Append text, merging with preceding text; pulldown-cmark splits text at
+/// arbitrary points, such as around smart punctuation
+fn push_text(out: &mut Vec<Inline>, text: &str) {
+    match out.last_mut() {
+        Some(Inline::Text(last)) => last.push_str(text),
+        _ => out.push(Inline::Text(text.to_string())),
+    }
+}
+
+/// The text content of inlines, as mdBook uses for heading ids
+fn plain_text(inlines: &[Inline]) -> String {
+    let mut text = String::new();
+
+    for inline in inlines {
+        match inline {
+            Inline::Text(t) | Inline::Code(t) => text.push_str(t),
+            Inline::Emphasis(children) | Inline::Strong(children) => {
+                text.push_str(&plain_text(children))
+            }
+            Inline::SoftBreak | Inline::HardBreak => text.push(' '),
+        }
+    }
+
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lower_default(content: &str) -> Vec<Node> {
+        lower(content, &Options::from_book(&BookConfig::default()))
+    }
+
+    fn heading(level: u8, id: &str, text: &str) -> Node {
+        Node::Heading(Heading {
+            level,
+            id: id.into(),
+            text: text.into(),
+        })
+    }
+
+    fn text(text: &str) -> Inline {
+        Inline::Text(text.into())
+    }
+
+    fn para(inlines: Vec<Inline>) -> Block {
+        Block::Paragraph(inlines)
+    }
+
+    fn block(block: Block) -> Node {
+        Node::Block(block)
+    }
+
+    fn item(blocks: Vec<Block>) -> ListItem {
+        ListItem { task: None, blocks }
+    }
+
+    #[test]
+    fn options_follow_the_html_renderer() {
+        let config: BookConfig = r#"
+            [output.html]
+            smart-punctuation = false
+            definition-lists = false
+
+            [output.html.code.hidelines]
+            python = "~"
+        "#
+        .parse()
+        .unwrap();
+
+        let options = Options::from_book(&config);
+        assert!(!options.smart_punctuation);
+        assert!(!options.definition_lists);
+        assert!(options.admonitions);
+        assert_eq!(
+            options.hidelines.get("python").map(String::as_str),
+            Some("~")
+        );
+    }
+
+    #[test]
+    fn headings_and_paragraphs() {
+        assert_eq!(
+            lower_default("# Title\n\nOne\ntwo.  \nThree.\n\n## Sub `code`\n\nFour."),
+            vec![
+                heading(1, "title", "Title"),
+                block(para(vec![
+                    text("One"),
+                    Inline::SoftBreak,
+                    text("two."),
+                    Inline::HardBreak,
+                    text("Three."),
+                ])),
+                heading(2, "sub-code", "Sub code"),
+                block(para(vec![text("Four.")])),
+            ]
+        );
+    }
+
+    #[test]
+    fn heading_ids_follow_mdbook() {
+        // Checked against the ids in mdBook 0.5.4's HTML output
+        let ids: Vec<String> = lower_default(
+            "# Usage\n# Usage\n# Custom {#usage}\n# Don't panic\n\nTerm\n: Definition\n\n\
+             # Term\n\n> # Inside\n\n# `--flag` *and* **more**\n\n# Usage\n\n# Inside",
+        )
+        .into_iter()
+        .filter_map(|node| match node {
+            Node::Heading(heading) => Some(heading.id),
+            Node::Block(_) => None,
+        })
+        .collect();
+
+        // The definition list term and the heading in the quote claim ids too
+        assert_eq!(
+            ids,
+            [
+                "usage",
+                "usage-1",
+                "usage",
+                "dont-panic",
+                "term-1",
+                "--flag-and-more",
+                "usage-2",
+                "inside-1"
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_headings_are_lead_ins() {
+        assert_eq!(
+            lower_default("> # Inside\n>\n> Text"),
+            vec![block(Block::Quote(vec![
+                Block::LeadIn("Inside".into()),
+                para(vec![text("Text")]),
+            ]))]
+        );
+    }
+
+    #[test]
+    fn inline_formatting() {
+        assert_eq!(
+            lower_default("a *b **c** `d`* ~~e~~ [f](https://example.com) g"),
+            vec![block(para(vec![
+                text("a "),
+                Inline::Emphasis(vec![
+                    text("b "),
+                    Inline::Strong(vec![text("c")]),
+                    text(" "),
+                    Inline::Code("d".into()),
+                ]),
+                text(" e f g"),
+            ]))]
+        );
+    }
+
+    #[test]
+    fn smart_punctuation_follows_options() {
+        assert_eq!(
+            lower_default("\"a\" -- b"),
+            vec![block(para(vec![text("\u{201C}a\u{201D} \u{2013} b")]))]
+        );
+    }
+
+    #[test]
+    fn images_and_html_are_dropped() {
+        assert_eq!(
+            lower_default("<!-- comment -->\n\n![alt text](img.png)\n\na <b>b</b> ![alt](i.png) c"),
+            vec![block(para(vec![text("a b  c")]))]
+        );
+    }
+
+    #[test]
+    fn tight_and_loose_lists() {
+        assert_eq!(
+            lower_default("- one\n- two\n  - nested\n\n3. a\n\n4. b"),
+            vec![
+                block(Block::List(List {
+                    kind: ListKind::Bullet,
+                    items: vec![
+                        item(vec![para(vec![text("one")])]),
+                        item(vec![
+                            para(vec![text("two")]),
+                            Block::List(List {
+                                kind: ListKind::Bullet,
+                                items: vec![item(vec![para(vec![text("nested")])])],
+                            }),
+                        ]),
+                    ],
+                })),
+                block(Block::List(List {
+                    kind: ListKind::Ordered { start: 3 },
+                    items: vec![
+                        item(vec![para(vec![text("a")])]),
+                        item(vec![para(vec![text("b")])]),
+                    ],
+                })),
+            ]
+        );
+    }
+
+    #[test]
+    fn task_lists() {
+        let task = |task, label| ListItem {
+            task: Some(task),
+            blocks: vec![para(vec![text(label)])],
+        };
+
+        // Tight and loose lists place the marker differently
+        for markdown in ["- [x] done\n- [ ] todo", "- [x] done\n\n- [ ] todo"] {
+            assert_eq!(
+                lower_default(markdown),
+                vec![block(Block::List(List {
+                    kind: ListKind::Bullet,
+                    items: vec![task(Task::Done, "done"), task(Task::Todo, "todo")],
+                }))],
+                "for {markdown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_blocks() {
+        assert_eq!(
+            lower_default("```rust\n# fn main() {\nlet x = 1;\n# }\n```\n\n    indented\n"),
+            vec![
+                block(Block::Code("let x = 1;".into())),
+                block(Block::Code("indented".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn block_quotes_and_admonitions() {
+        assert_eq!(
+            lower_default("> quoted\n\n> [!NOTE]\n> noted"),
+            vec![
+                block(Block::Quote(vec![para(vec![text("quoted")])])),
+                block(Block::Quote(vec![para(vec![text("noted")])])),
+            ]
+        );
+    }
+
+    #[test]
+    fn unsupported_blocks_are_skipped() {
+        assert_eq!(
+            lower_default(
+                "| a |\n|---|\n| b |\n\nTerm\n: Def\n\nText[^1]\n\n[^1]: Note\n\n---\n\nEnd"
+            ),
+            vec![
+                block(para(vec![text("Text")])),
+                block(para(vec![text("End")])),
+            ]
+        );
+    }
+}
