@@ -1,0 +1,36 @@
+# Exercises mdbook-madman end to end; see the `integration` check in flake.nix
+
+[book]
+title = "Fixture"
+description = "a book for testing mdbook-madman"
+
+[build]
+build-dir = "man"
+
+[output.madman]
+manual = "Fixture Manual"
+source = "Fixture 1.0"
+
+# Pro forma: explicit headings, fragments and a README
+[[output.madman.page]]
+name = "fixture"
+section = 1
+description = "exercise the renderer"
+content = [
+  { heading = "SYNOPSIS", source = "usage.md#synopsis" },
+  { heading = "DESCRIPTION", source = ["README.md", "usage.md#description"] },
+  "untitled.md",
+]
+
+# Free-form: a single bare chapter
+[[output.madman.page]]
+name = "fixture.toml"
+section = "5"
+description = "fixture configuration file"
+content = ["configuration.md"]
+
+# The whole book
+[[output.madman.page]]
+name = "fixture-book"
+section = 7
+description = "the complete fixture book"
