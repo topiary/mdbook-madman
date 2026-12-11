@@ -1,13 +1,21 @@
 //! Assembling manpages from the book's chapters, per the configuration
 //!
-//! Each content entry contributes headings and blocks from its sources. How a
-//! source heading maps onto the manpage is relative to the entry:
+//! Each content entry contributes headings and blocks from its sources. A
+//! source has a *title* if it starts with a heading that is the only one at
+//! its level, as is the case for a conventional chapter, or for any fragment.
+//! Otherwise its shallowest headings are its top-level divisions.
 //!
-//! * A bare entry's shallowest headings become sections (`.SH`), the next
-//!   level down subsections (`.SS`) and anything deeper lead-ins.
-//! * An explicit entry opens a section with the given heading. If a source
-//!   begins with a heading (e.g. its title, or the heading its fragment
-//!   selects), that heading is replaced, so its children become subsections.
+//! Every entry produces one section (`.SH`) per source, or per entry when its
+//! heading is explicit:
+//!
+//! * A bare entry's section is headed by the source's title or, without one,
+//!   by its chapter's name.
+//! * An explicit entry's section is headed as given, replacing any titles.
+//!
+//! Either way, the source's top-level divisions become subsections (`.SS`) and
+//! anything deeper becomes a lead-in. Deciding structure by the title, rather
+//! than by whatever happens to precede the first heading, keeps sibling
+//! headings alike and insensitive to incidental prose.
 //!
 //! Because `man(7)` can't return to a section's body after a subsection,
 //! blocks always append to the last subsection when there is one.
@@ -161,29 +169,51 @@ fn select(nodes: Vec<Node>, id: &str) -> Option<Vec<Node>> {
     Some(selected)
 }
 
-/// Where a source heading lands, relative to a base level
-enum Depth {
-    Section,
-    Subsection,
-    LeadIn,
+/// A source, split into its title (if it has one) and the rest
+#[derive(Debug, PartialEq, Eq)]
+struct Split {
+    title: Option<String>,
+    body: Vec<Node>,
+
+    /// The level that the body's top-level divisions are immediately beneath
+    base: u8,
 }
 
-fn depth(level: u8, base: u8) -> Depth {
-    match level.saturating_sub(base) {
-        0 => Depth::Section,
-        1 => Depth::Subsection,
-        _ => Depth::LeadIn,
-    }
-}
-
-fn shallowest(nodes: &[Node]) -> Option<u8> {
-    nodes
-        .iter()
-        .filter_map(|node| match node {
+fn split(mut nodes: Vec<Node>) -> Split {
+    let levels = || {
+        nodes.iter().filter_map(|node| match node {
             Node::Heading(heading) => Some(heading.level),
             Node::Block(_) => None,
         })
-        .min()
+    };
+
+    let Some(shallowest) = levels().min() else {
+        return Split {
+            title: None,
+            body: nodes,
+            base: 0,
+        };
+    };
+
+    let titled = matches!(nodes.first(), Some(Node::Heading(heading)) if heading.level == shallowest)
+        && levels().filter(|&level| level == shallowest).count() == 1;
+
+    if titled {
+        let Node::Heading(title) = nodes.remove(0) else {
+            unreachable!("checked to be a heading");
+        };
+        Split {
+            title: Some(title.text),
+            body: nodes,
+            base: shallowest,
+        }
+    } else {
+        Split {
+            title: None,
+            body: nodes,
+            base: shallowest - 1,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -218,60 +248,30 @@ impl Builder {
         }
     }
 
-    /// Add a bare source, whose content before its first section-level
-    /// heading goes in a section named after its chapter
+    /// Add a bare source, as a section headed by its title or else by its
+    /// chapter's name
     fn bare(&mut self, chapter_name: &str, nodes: Vec<Node>) {
-        let Some(base) = shallowest(&nodes) else {
-            if !nodes.is_empty() {
-                self.open_section(chapter_name);
-            }
-            nodes.into_iter().for_each(|node| self.node(node, 0));
-            return;
-        };
-
-        let mut opened = false;
-        for node in nodes {
-            let opens = matches!(&node, Node::Heading(heading) if heading.level == base);
-            if !opened && !opens {
-                self.open_section(chapter_name);
-            }
-            opened = true;
-            self.node(node, base);
-        }
+        let split = split(nodes);
+        self.open_section(split.title.as_deref().unwrap_or(chapter_name));
+        self.body(split);
     }
 
-    /// Add a source to the section opened for an explicit entry
-    fn explicit(&mut self, mut nodes: Vec<Node>) {
-        let base = match nodes.first() {
-            Some(Node::Heading(heading)) => {
-                let base = heading.level;
-                nodes.remove(0);
-                base
-            }
-            // Headings at the shallowest level become subsections
-            _ => shallowest(&nodes).map_or(0, |level| level - 1),
-        };
+    /// Add a source to the section opened for an explicit entry, which
+    /// replaces its title
+    fn explicit(&mut self, nodes: Vec<Node>) {
+        self.body(split(nodes));
+    }
 
-        for node in nodes {
+    fn body(&mut self, Split { body, base, .. }: Split) {
+        for node in body {
             match node {
-                // Siblings of a replaced heading can't open sections of their
-                // own within an explicit entry
-                Node::Heading(heading) if heading.level <= base => {
+                // A split's body has no headings at or above its base
+                Node::Heading(heading) if heading.level <= base + 1 => {
                     self.open_subsection(&heading.text)
                 }
-                node => self.node(node, base),
+                Node::Heading(heading) => self.push(Block::LeadIn(heading.text)),
+                Node::Block(block) => self.push(block),
             }
-        }
-    }
-
-    fn node(&mut self, node: Node, base: u8) {
-        match node {
-            Node::Heading(heading) => match depth(heading.level, base) {
-                Depth::Section => self.open_section(&heading.text),
-                Depth::Subsection => self.open_subsection(&heading.text),
-                Depth::LeadIn => self.push(Block::LeadIn(heading.text)),
-            },
-            Node::Block(block) => self.push(block),
         }
     }
 
@@ -386,10 +386,12 @@ mod tests {
             assemble_one("", &book).unwrap(),
             vec![
                 section("One", vec![para("First.")], vec![]),
-                // Content before any heading is filed under the chapter's
-                // name, but the chapter's own headings are unaffected by it
-                section("Two", vec![para("Untitled.")], vec![]),
-                section("Sub", vec![para("Second.")], vec![]),
+                // An untitled chapter is headed by its name
+                section(
+                    "Two",
+                    vec![para("Untitled.")],
+                    vec![subsection("Sub", vec![para("Second.")])]
+                ),
             ]
         );
     }
@@ -465,15 +467,45 @@ mod tests {
     }
 
     #[test]
-    fn explicit_entries_demote_sibling_headings() {
-        let book = book(&[("Two", "two.md", "# A\n\na\n\n# B\n\nb")]);
+    fn sibling_headings_are_alike_regardless_of_preceding_prose() {
+        for content in ["## A\n\na\n\n## B\n\nb", "Intro.\n\n## A\n\na\n\n## B\n\nb"] {
+            let book = book(&[("Chapter", "c.md", content)]);
+            let intro = if content.starts_with("Intro") {
+                vec![para("Intro.")]
+            } else {
+                vec![]
+            };
+            let subsections = vec![
+                subsection("A", vec![para("a")]),
+                subsection("B", vec![para("b")]),
+            ];
+
+            assert_eq!(
+                assemble_one(&page(r#"["c.md"]"#), &book).unwrap(),
+                vec![section("Chapter", intro.clone(), subsections.clone())],
+                "bare, for {content:?}"
+            );
+            assert_eq!(
+                assemble_one(&page(r#"[{ heading = "H", source = "c.md" }]"#), &book).unwrap(),
+                vec![section("H", intro, subsections)],
+                "explicit, for {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn several_top_level_headings_are_not_a_title() {
+        let book = book(&[("Chapter", "c.md", "# A\n\na\n\n# B\n\nb")]);
 
         assert_eq!(
-            assemble_one(&page(r#"[{ heading = "H", source = "two.md" }]"#), &book).unwrap(),
+            assemble_one(&page(r#"["c.md"]"#), &book).unwrap(),
             vec![section(
-                "H",
-                vec![para("a")],
-                vec![subsection("B", vec![para("b")])]
+                "Chapter",
+                vec![],
+                vec![
+                    subsection("A", vec![para("a")]),
+                    subsection("B", vec![para("b")])
+                ]
             )]
         );
     }
