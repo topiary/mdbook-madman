@@ -1,27 +1,19 @@
-#[expect(dead_code, reason = "consumed by page assembly, in a later commit")]
+mod assemble;
 mod config;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by page assembly, in a later commit")
-)]
 mod lower;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by page assembly, in a later commit")
-)]
 mod man;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by page assembly, in a later commit")
-)]
 mod roff;
 
-use std::io;
 use std::process::ExitCode;
+use std::{env, fs, io};
 
+use anyhow::Context;
 use config::Config;
 use env_logger::Builder;
+use jiff::Timestamp;
+use jiff::tz::Offset;
 use log::LevelFilter;
+use man::Date;
 use mdbook_renderer::{MDBOOK_VERSION, RenderContext};
 use semver::{Version, VersionReq};
 
@@ -54,7 +46,37 @@ fn run() -> anyhow::Result<()> {
     let config = Config::from_book(&ctx.config)?;
     log::debug!("Configuration: {config:#?}");
 
+    let options = lower::Options::from_book(&ctx.config);
+    let date = build_date(
+        env::var("SOURCE_DATE_EPOCH").ok().as_deref(),
+        Timestamp::now(),
+    )?;
+
+    for manpage in assemble::assemble(&config, &ctx.book, &options, Some(date))? {
+        let path = ctx.destination.join(&manpage.filename);
+        fs::write(&path, roff::render(&manpage.document))
+            .with_context(|| format!("Could not write {}", path.display()))?;
+        log::info!("Wrote {}", path.display());
+    }
+
     Ok(())
+}
+
+/// The date for the title line: per `SOURCE_DATE_EPOCH`, if set, for
+/// reproducible builds; otherwise today, in UTC
+fn build_date(source_date_epoch: Option<&str>, now: Timestamp) -> anyhow::Result<Date> {
+    let timestamp = match source_date_epoch {
+        None => now,
+        Some(epoch) => {
+            let seconds = epoch
+                .trim()
+                .parse()
+                .with_context(|| format!("SOURCE_DATE_EPOCH is not a number: {epoch:?}"))?;
+            Timestamp::from_second(seconds).context("SOURCE_DATE_EPOCH is out of range")?
+        }
+    };
+
+    Ok(Offset::UTC.to_datetime(timestamp).date())
 }
 
 /// Is the calling mdBook's version semver-compatible with the one we were
@@ -93,5 +115,20 @@ mod tests {
     #[test]
     fn unparsable_version_is_an_error() {
         assert!(is_compatible("0.5.4", "not a version").is_err());
+    }
+
+    #[test]
+    fn build_date_prefers_source_date_epoch() {
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+
+        assert_eq!(
+            build_date(Some("1700000000"), now).unwrap(),
+            jiff::civil::date(2023, 11, 14)
+        );
+        assert_eq!(
+            build_date(None, now).unwrap(),
+            jiff::civil::date(2027, 1, 15)
+        );
+        assert!(build_date(Some("yesterday"), now).is_err());
     }
 }
