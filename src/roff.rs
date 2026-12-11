@@ -3,7 +3,8 @@
 pub mod escape;
 
 use crate::man::{
-    Block, Document, Inline, List, ListItem, ListKind, Section, Task, Title, image_description,
+    Block, Definition, Document, Inline, List, ListItem, ListKind, Section, Task, Title,
+    image_description,
 };
 
 /// Indentation of quotes and code blocks, in ens
@@ -129,6 +130,7 @@ impl Writer {
 
             // Each item starts its own paragraph
             Block::List(list) => self.list(list),
+            Block::DefinitionList(definitions) => self.definition_list(definitions),
 
             Block::Code(code) => {
                 paragraph_break(self);
@@ -162,25 +164,41 @@ impl Writer {
 
         for (item, tag) in list.items.iter().zip(&tags) {
             self.request("IP", &[&tag.roff, &indent]);
+            self.tagged_body(&item.blocks, &[&indent]);
+        }
+    }
 
-            // A leading paragraph shares the line with the tag; anything else
-            // is indented to match it
-            let rest = match item.blocks.split_first() {
-                Some((Block::Paragraph(inlines), rest)) => {
-                    self.inlines(inlines, Style::default());
-                    self.ensure_line_start();
-                    rest
-                }
-                _ => &item.blocks[..],
-            };
+    fn definition_list(&mut self, definitions: &[Definition]) {
+        for definition in definitions {
+            // The default indent is conventional for option lists; a term
+            // wider than it pushes the body onto the following line
+            self.request("TP", &[]);
+            self.inlines(&definition.term, Style::default());
+            self.ensure_line_start();
 
-            if !rest.is_empty() {
-                self.request("RS", &[&indent]);
-                for block in rest {
-                    self.block(block, false);
-                }
-                self.request("RE", &[]);
+            // Without an argument, .RS aligns with the .TP body
+            self.tagged_body(&definition.body, &[]);
+        }
+    }
+
+    /// The body of a tagged paragraph (.IP or .TP). A leading paragraph shares
+    /// the tagged paragraph; anything else is indented to align with it.
+    fn tagged_body(&mut self, blocks: &[Block], indent: &[&str]) {
+        let rest = match blocks.split_first() {
+            Some((Block::Paragraph(inlines), rest)) => {
+                self.inlines(inlines, Style::default());
+                self.ensure_line_start();
+                rest
             }
+            _ => blocks,
+        };
+
+        if !rest.is_empty() {
+            self.request("RS", indent);
+            for block in rest {
+                self.block(block, false);
+            }
+            self.request("RE", &[]);
         }
     }
 
@@ -513,6 +531,57 @@ mod tests {
         .IP "10." 4
         x
         "#);
+    }
+
+    #[test]
+    fn definition_lists() {
+        let term = |term: &str| vec![Inline::Code(term.into())];
+
+        assert_snapshot!(body(vec![Block::DefinitionList(vec![
+            Definition {
+                term: term("--quiet"),
+                body: vec![para(vec![text("Say less.")])],
+            },
+            Definition {
+                term: vec![Inline::Code("--config".into()), text(" "), Inline::Emphasis(vec![text("FILE")])],
+                body: vec![
+                    para(vec![text("Read it.")]),
+                    para(vec![text("Again.")]),
+                    Block::Code("fixture --config f.toml".into()),
+                ],
+            },
+            Definition {
+                term: term("--example"),
+                body: vec![Block::Code("example".into())],
+            },
+        ])]), @r"
+        .TP
+        \fB\-\-quiet\fR
+        Say less.
+        .TP
+        \fB\-\-config\fR \fIFILE\fR
+        Read it.
+        .RS
+        .PP
+        Again.
+        .PP
+        .RS 4
+        .EX
+        fixture \-\-config f.toml
+        .EE
+        .RE
+        .RE
+        .TP
+        \fB\-\-example\fR
+        .RS
+        .PP
+        .RS 4
+        .EX
+        example
+        .EE
+        .RE
+        .RE
+        ");
     }
 
     #[test]

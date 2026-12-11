@@ -57,6 +57,9 @@ pub enum Block {
 
     List(List),
 
+    /// Terms and their definitions, as in a list of command line options
+    DefinitionList(Vec<Definition>),
+
     /// Verbatim text, without a trailing newline
     Code(String),
 
@@ -80,6 +83,15 @@ pub enum ListKind {
 pub struct ListItem {
     pub task: Option<Task>,
     pub blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Definition {
+    /// A single line, which `.TP` requires
+    pub term: Vec<Inline>,
+
+    /// The blocks of all the term's definitions, in order
+    pub body: Vec<Block>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

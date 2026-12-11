@@ -19,7 +19,7 @@ use mdbook_markdown::{MarkdownOptions, new_cmark_parser};
 use mdbook_renderer::config::Config as BookConfig;
 
 use crate::config::Config;
-use crate::man::{Block, Inline, List, ListItem, ListKind, Task, image_description};
+use crate::man::{Block, Definition, Inline, List, ListItem, ListKind, Task, image_description};
 use ids::IdGenerator;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,11 +179,7 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
 
             Tag::List(start) => Block::List(self.list(start)),
 
-            Tag::DefinitionList => {
-                log::warn!("Skipping definition list: not yet supported");
-                self.skip_definition_list();
-                return None;
-            }
+            Tag::DefinitionList => Block::DefinitionList(self.definition_list()),
 
             Tag::Table(_) => {
                 log::warn!("Skipping table: not yet supported");
@@ -315,20 +311,39 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
         }
     }
 
-    /// Definition list terms get ids in mdBook, which affect the numbering of
-    /// duplicate heading ids, so they must be accounted for even when skipped
-    fn skip_definition_list(&mut self) {
+    fn definition_list(&mut self) -> Vec<Definition> {
+        let mut definitions: Vec<Definition> = Vec::new();
+
         while let Some(event) = self.events.next() {
             match event {
                 Event::End(TagEnd::DefinitionList) => break,
-                Event::Start(Tag::DefinitionList) => self.skip_definition_list(),
+
                 Event::Start(Tag::DefinitionListTitle) => {
-                    let text = id_text(&self.inlines(TagEnd::DefinitionListTitle));
-                    self.ids.generate(&text);
+                    let term = self.inlines(TagEnd::DefinitionListTitle);
+
+                    // mdBook gives terms ids, which affect the numbering of
+                    // duplicate heading ids
+                    self.ids.generate(&id_text(&term));
+
+                    definitions.push(Definition {
+                        term: single_line(term),
+                        body: Vec::new(),
+                    });
                 }
+
+                Event::Start(Tag::DefinitionListDefinition) => {
+                    let blocks = self.blocks(TagEnd::DefinitionListDefinition);
+                    match definitions.last_mut() {
+                        Some(definition) => definition.body.extend(blocks),
+                        None => log::warn!("Skipping a definition without a term"),
+                    }
+                }
+
                 _ => {}
             }
         }
+
+        definitions
     }
 }
 
@@ -355,6 +370,24 @@ fn push_text(out: &mut Vec<Inline>, text: &str) {
         Some(Inline::Text(last)) => last.push_str(text),
         _ => out.push(Inline::Text(text.to_string())),
     }
+}
+
+/// Inlines on a single line, with breaks as spaces: a term spread over
+/// several source lines is still one term, as in HTML
+fn single_line(inlines: Vec<Inline>) -> Vec<Inline> {
+    let mut out = Vec::new();
+
+    for inline in inlines {
+        match inline {
+            Inline::SoftBreak | Inline::HardBreak => push_text(&mut out, " "),
+            Inline::Text(text) => push_text(&mut out, &text),
+            Inline::Emphasis(children) => out.push(Inline::Emphasis(single_line(children))),
+            Inline::Strong(children) => out.push(Inline::Strong(single_line(children))),
+            inline => out.push(inline),
+        }
+    }
+
+    out
 }
 
 /// The text content of inlines, as mdBook uses for heading ids. Images
@@ -651,11 +684,39 @@ mod tests {
     }
 
     #[test]
+    fn definition_lists() {
+        assert_eq!(
+            lower_default("`-q`\n`--quiet`\n: Say less.\n: Or *nothing*.\n\nTerm\n: Tight"),
+            vec![block(Block::DefinitionList(vec![
+                Definition {
+                    // One term over two lines, joined
+                    term: vec![
+                        Inline::Code("-q".into()),
+                        text(" "),
+                        Inline::Code("--quiet".into()),
+                    ],
+                    // Two definitions, concatenated
+                    body: vec![
+                        para(vec![text("Say less.")]),
+                        para(vec![
+                            text("Or "),
+                            Inline::Emphasis(vec![text("nothing")]),
+                            text(".")
+                        ]),
+                    ],
+                },
+                Definition {
+                    term: vec![text("Term")],
+                    body: vec![para(vec![text("Tight")])],
+                },
+            ]))]
+        );
+    }
+
+    #[test]
     fn unsupported_blocks_are_skipped() {
         assert_eq!(
-            lower_default(
-                "| a |\n|---|\n| b |\n\nTerm\n: Def\n\nText[^1]\n\n[^1]: Note\n\n---\n\nEnd"
-            ),
+            lower_default("| a |\n|---|\n| b |\n\nText[^1]\n\n[^1]: Note\n\n---\n\nEnd"),
             vec![
                 block(para(vec![text("Text")])),
                 block(para(vec![text("End")])),

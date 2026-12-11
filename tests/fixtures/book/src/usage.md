@@ -21,6 +21,25 @@ Images, like ![this one](logo.png), are described by their alt text.
 
 ### Options
 
+`-q`, `--quiet`
+: Say less.
+: Or nothing at all.
+
+`--config` *FILE*
+: Read configuration from *FILE*.
+
+  A second paragraph, then some code:
+
+  ```
+  fixture --config fixture.toml
+  ```
+
+`-v`
+`--verbose`
+: A term spread over two source lines.
+
+### Lists
+
 - `--verbose`: say more
 - `--help`: show help
   1. nested and ordered
