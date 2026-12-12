@@ -165,6 +165,17 @@ impl Writer {
                 self.blocks(blocks);
                 self.request("RE", &[]);
             }
+
+            Block::Admonition { kind, blocks } => {
+                paragraph_break(self);
+                self.request("RS", &[BLOCK_INDENT]);
+                self.line(&format!("\\fB{}\\fR", kind.label()));
+                if !blocks.is_empty() {
+                    self.request("br", &[]);
+                    self.blocks(blocks);
+                }
+                self.request("RE", &[]);
+            }
         }
     }
 
@@ -475,7 +486,7 @@ fn wide_columns(widths: &[usize], available: usize) -> Vec<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::man::Subsection;
+    use crate::man::{AdmonitionKind, Subsection};
     use insta::assert_snapshot;
 
     fn document(sections: Vec<Section>) -> Document {
@@ -632,6 +643,27 @@ mod tests {
         Again.
         .RE
         "#);
+    }
+
+    #[test]
+    fn admonitions() {
+        assert_snapshot!(body(vec![
+            para(vec![text("Before.")]),
+            Block::Admonition {
+                kind: AdmonitionKind::Warning,
+                blocks: vec![para(vec![text("Careful.")]), para(vec![text("Really.")])],
+            },
+        ]), @r"
+        Before.
+        .PP
+        .RS 4
+        \fBWarning\fR
+        .br
+        Careful.
+        .PP
+        Really.
+        .RE
+        ");
     }
 
     #[test]

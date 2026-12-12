@@ -67,6 +67,34 @@ pub enum Block {
 
     /// An indented block
     Quote(Vec<Block>),
+
+    /// A labelled, indented block, such as a note or warning
+    Admonition {
+        kind: AdmonitionKind,
+        blocks: Vec<Block>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmonitionKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl AdmonitionKind {
+    /// As titled in mdBook's HTML
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Note => "Note",
+            Self::Tip => "Tip",
+            Self::Important => "Important",
+            Self::Warning => "Warning",
+            Self::Caution => "Caution",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

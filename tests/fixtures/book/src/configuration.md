@@ -19,7 +19,23 @@ let config = fixture::Config::load()?;
 > Quoted text is indented.
 
 > [!NOTE]
-> Admonitions are indented too.
+> Admonitions are labelled and indented.
+
+> [!WARNING]
+> They can contain anything:
+>
+> - such as
+> - lists
+
+<div class="warning">
+
+A warning `div`, as written before mdBook supported admonitions.
+
+</div>
+
+<div class="warning">
+A compact warning div, whose content is <em>raw</em> HTML.
+</div>
 
 ## Settings
 

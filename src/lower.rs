@@ -14,14 +14,14 @@ mod ids;
 use std::collections::HashMap;
 use std::iter::Peekable;
 
-use mdbook_markdown::pulldown_cmark::{self, Event, Tag, TagEnd};
+use mdbook_markdown::pulldown_cmark::{self, BlockQuoteKind, Event, Tag, TagEnd};
 use mdbook_markdown::{MarkdownOptions, new_cmark_parser};
 use mdbook_renderer::config::Config as BookConfig;
 
 use crate::config::Config;
 use crate::man::{
-    Alignment, Block, Cell, Definition, Inline, List, ListItem, ListKind, Table, Task,
-    image_description,
+    AdmonitionKind, Alignment, Block, Cell, Definition, Inline, List, ListItem, ListKind, Table,
+    Task, image_description,
 };
 use ids::IdGenerator;
 
@@ -86,7 +86,7 @@ pub fn lower(content: &str, options: &Options) -> Vec<Node> {
         task: None,
     };
 
-    lowerer.nodes(None)
+    lowerer.nodes(Until::Input)
 }
 
 /// A recursive descent over pulldown-cmark's event stream, where each method
@@ -101,8 +101,8 @@ struct Lowerer<'a, 'o, I: Iterator<Item = Event<'a>>> {
 }
 
 impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
-    /// Nodes up to the given end tag, or the end of input
-    fn nodes(&mut self, end: Option<TagEnd>) -> Vec<Node> {
+    /// Nodes up to the given terminator
+    fn nodes(&mut self, until: Until) -> Vec<Node> {
         let mut nodes = Vec::new();
 
         // Inline content outside a paragraph, as in tight list items
@@ -113,9 +113,46 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
             }
         };
 
-        while let Some(event) = self.events.next() {
+        loop {
+            // An unclosed <div> mustn't consume the end of its container
+            if until == Until::DivClose && matches!(self.events.peek(), Some(Event::End(_))) {
+                log::warn!("Unclosed warning <div>");
+                break;
+            }
+
+            let Some(event) = self.events.next() else {
+                break;
+            };
+
             match event {
-                Event::End(tag) if Some(tag) == end => break,
+                Event::End(tag) if until == Until::End(tag) => break,
+
+                Event::Start(Tag::HtmlBlock) => {
+                    flush(&mut run, &mut nodes);
+                    match classify_html(&self.html_block()) {
+                        Html::DivClose if until == Until::DivClose => break,
+
+                        // mdBook styles these divs as warnings, which was the
+                        // way to write one before it supported admonitions
+                        Html::Warning { text, closed } => {
+                            let mut blocks: Vec<Block> = Some(text)
+                                .filter(|text| !text.is_empty())
+                                .map(|text| Block::Paragraph(vec![Inline::Text(text)]))
+                                .into_iter()
+                                .collect();
+                            if !closed {
+                                blocks.extend(self.blocks(Until::DivClose));
+                            }
+                            nodes.push(Node::Block(Block::Admonition {
+                                kind: AdmonitionKind::Warning,
+                                blocks,
+                            }));
+                        }
+
+                        // HTML is meaningless in a manpage, and often comments
+                        _ => log::debug!("Skipping HTML block"),
+                    }
+                }
 
                 Event::Start(tag) if is_block(&tag) => {
                     flush(&mut run, &mut nodes);
@@ -136,14 +173,27 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
     }
 
     /// Blocks within a container, where headings can't be structural
-    fn blocks(&mut self, end: TagEnd) -> Vec<Block> {
-        self.nodes(Some(end))
+    fn blocks(&mut self, until: Until) -> Vec<Block> {
+        self.nodes(until)
             .into_iter()
             .map(|node| match node {
                 Node::Heading(heading) => Block::LeadIn(heading.text),
                 Node::Block(block) => block,
             })
             .collect()
+    }
+
+    /// The raw content of an HTML block
+    fn html_block(&mut self) -> String {
+        let mut html = String::new();
+        for event in self.events.by_ref() {
+            match event {
+                Event::Html(text) | Event::Text(text) => html.push_str(&text),
+                Event::End(TagEnd::HtmlBlock) => break,
+                _ => {}
+            }
+        }
+        html
     }
 
     fn block(&mut self, tag: Tag<'a>) -> Option<Node> {
@@ -166,7 +216,20 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
                 }));
             }
 
-            Tag::BlockQuote(kind) => Block::Quote(self.blocks(TagEnd::BlockQuote(kind))),
+            Tag::BlockQuote(None) => {
+                Block::Quote(self.blocks(Until::End(TagEnd::BlockQuote(None))))
+            }
+
+            Tag::BlockQuote(Some(kind)) => Block::Admonition {
+                kind: match kind {
+                    BlockQuoteKind::Note => AdmonitionKind::Note,
+                    BlockQuoteKind::Tip => AdmonitionKind::Tip,
+                    BlockQuoteKind::Important => AdmonitionKind::Important,
+                    BlockQuoteKind::Warning => AdmonitionKind::Warning,
+                    BlockQuoteKind::Caution => AdmonitionKind::Caution,
+                },
+                blocks: self.blocks(Until::End(TagEnd::BlockQuote(Some(kind)))),
+            },
 
             Tag::CodeBlock(kind) => {
                 let mut text = String::new();
@@ -209,7 +272,7 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
         while let Some(event) = self.events.next() {
             match event {
                 Event::Start(Tag::Item) => {
-                    let blocks = self.blocks(TagEnd::Item);
+                    let blocks = self.blocks(Until::End(TagEnd::Item));
                     items.push(ListItem {
                         task: self.task.take(),
                         blocks,
@@ -376,7 +439,7 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
                 }
 
                 Event::Start(Tag::DefinitionListDefinition) => {
-                    let blocks = self.blocks(TagEnd::DefinitionListDefinition);
+                    let blocks = self.blocks(Until::End(TagEnd::DefinitionListDefinition));
                     match definitions.last_mut() {
                         Some(definition) => definition.body.extend(blocks),
                         None => log::warn!("Skipping a definition without a term"),
@@ -389,6 +452,94 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
 
         definitions
     }
+}
+
+/// Where a sequence of nodes ends
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Until {
+    Input,
+    End(TagEnd),
+
+    /// The `</div>` closing a warning `<div>`
+    DivClose,
+}
+
+/// HTML blocks that carry meaning for a manpage
+#[derive(Debug, PartialEq, Eq)]
+enum Html {
+    /// A `<div class="warning">`, with any raw text following the opening tag
+    /// in the same block, and whether the block also closes it
+    Warning {
+        text: String,
+        closed: bool,
+    },
+    DivClose,
+    Other,
+}
+
+fn classify_html(html: &str) -> Html {
+    let html = html.trim();
+    if html.eq_ignore_ascii_case("</div>") {
+        return Html::DivClose;
+    }
+
+    let Some(rest) = after_warning_div(html) else {
+        return Html::Other;
+    };
+
+    // Without blank lines, mdBook shows the content as raw HTML, not Markdown
+    let (content, closed) = match rest.trim_end().strip_suffix("</div>") {
+        Some(content) => (content, true),
+        None => (rest, false),
+    };
+
+    Html::Warning {
+        text: strip_tags(content)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        closed,
+    }
+}
+
+/// The remainder of the HTML after an opening `<div>` tag with the `warning`
+/// class, if that's how it starts
+fn after_warning_div(html: &str) -> Option<&str> {
+    let end = html.find('>')?;
+    let tag = html[..end].to_ascii_lowercase();
+    let attributes = tag.strip_prefix("<div")?;
+
+    // Attributes must be separated from the tag name
+    if !attributes.is_empty() && !attributes.starts_with(char::is_whitespace) {
+        return None;
+    }
+
+    let value = attributes.split_once("class=")?.1;
+    let classes = match value.chars().next()? {
+        quote @ ('"' | '\'') => value[1..].split(quote).next()?,
+        _ => value.split_whitespace().next()?,
+    };
+
+    classes
+        .split_whitespace()
+        .any(|class| class == "warning")
+        .then(|| &html[end + 1..])
+}
+
+fn strip_tags(html: &str) -> String {
+    let mut text = String::with_capacity(html.len());
+    let mut in_tag = false;
+
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+
+    text
 }
 
 fn is_block(tag: &Tag) -> bool {
@@ -719,10 +870,17 @@ mod tests {
     #[test]
     fn block_quotes_and_admonitions() {
         assert_eq!(
-            lower_default("> quoted\n\n> [!NOTE]\n> noted"),
+            lower_default("> quoted\n\n> [!NOTE]\n> noted\n\n> [!CAUTION]\n> careful"),
             vec![
                 block(Block::Quote(vec![para(vec![text("quoted")])])),
-                block(Block::Quote(vec![para(vec![text("noted")])])),
+                block(Block::Admonition {
+                    kind: AdmonitionKind::Note,
+                    blocks: vec![para(vec![text("noted")])],
+                }),
+                block(Block::Admonition {
+                    kind: AdmonitionKind::Caution,
+                    blocks: vec![para(vec![text("careful")])],
+                }),
             ]
         );
     }
@@ -774,6 +932,68 @@ mod tests {
                     vec![vec![text("b")], vec![text("2")], vec![text("3")]],
                 ],
             }))]
+        );
+    }
+
+    #[test]
+    fn warning_divs_are_admonitions() {
+        let warning = |blocks| {
+            block(Block::Admonition {
+                kind: AdmonitionKind::Warning,
+                blocks,
+            })
+        };
+
+        // Content separated by blank lines is Markdown
+        assert_eq!(
+            lower_default("<div class=\"warning\">\n\nCareful *now*.\n\n- one\n\n</div>\n\nAfter."),
+            vec![
+                warning(vec![
+                    para(vec![
+                        text("Careful "),
+                        Inline::Emphasis(vec![text("now")]),
+                        text(".")
+                    ]),
+                    Block::List(List {
+                        kind: ListKind::Bullet,
+                        items: vec![item(vec![para(vec![text("one")])])],
+                    }),
+                ]),
+                block(para(vec![text("After.")])),
+            ]
+        );
+
+        // Otherwise it's raw text
+        assert_eq!(
+            lower_default("<div class='note warning'>\nUse with <em>care</em>.\n</div>"),
+            vec![warning(vec![para(vec![text("Use with care.")])])]
+        );
+    }
+
+    #[test]
+    fn other_divs_are_skipped() {
+        assert_eq!(
+            lower_default(
+                "<div class=\"warnings\">\n\nText\n\n</div>\n\n<div id=\"warning\">\nRaw\n</div>"
+            ),
+            vec![block(para(vec![text("Text")]))]
+        );
+    }
+
+    #[test]
+    fn unclosed_warning_divs_stay_within_their_container() {
+        assert_eq!(
+            lower_default("- <div class=\"warning\">\n\n  Inside\n\nOutside"),
+            vec![
+                block(Block::List(List {
+                    kind: ListKind::Bullet,
+                    items: vec![item(vec![Block::Admonition {
+                        kind: AdmonitionKind::Warning,
+                        blocks: vec![para(vec![text("Inside")])],
+                    }])],
+                })),
+                block(para(vec![text("Outside")])),
+            ]
         );
     }
 
