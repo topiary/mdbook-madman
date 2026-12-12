@@ -102,17 +102,26 @@ fn sections(
         Content::Entries(entries) => {
             for entry in entries {
                 match entry {
-                    ContentEntry::Bare(source) => {
-                        let (chapter, lowered) = resolve(page, book, source, options)?;
+                    ContentEntry::Bare {
+                        source,
+                        subsections,
+                    } => {
+                        let (chapter, lowered) =
+                            resolve(page, book, source, *subsections, options)?;
                         let nodes =
                             notes.resolve(lowered.nodes, &Scope::new(chapter, &lowered.footnotes));
                         builder.bare(&chapter.name, nodes);
                     }
 
-                    ContentEntry::Explicit { heading, sources } => {
+                    ContentEntry::Explicit {
+                        heading,
+                        sources,
+                        subsections,
+                    } => {
                         builder.open_section(heading);
                         for source in sources {
-                            let (chapter, lowered) = resolve(page, book, source, options)?;
+                            let (chapter, lowered) =
+                                resolve(page, book, source, *subsections, options)?;
                             let nodes = notes
                                 .resolve(lowered.nodes, &Scope::new(chapter, &lowered.footnotes));
                             builder.explicit(nodes);
@@ -135,6 +144,7 @@ fn resolve<'b>(
     page: &Page,
     book: &'b Book,
     source: &SourceRef,
+    subsections: bool,
     options: &lower::Options,
 ) -> Result<(&'b Chapter, lower::Chapter), AssembleError> {
     let wanted = source.chapter.strip_prefix(".").unwrap_or(&source.chapter);
@@ -161,7 +171,25 @@ fn resolve<'b>(
             })?;
     }
 
+    if !subsections {
+        lowered.nodes = introduction(lowered.nodes);
+    }
+
     Ok((chapter, lowered))
+}
+
+/// A source's leading heading, if it has one, and the blocks up to the next
+/// heading: in a chapter, its title and introduction
+fn introduction(nodes: Vec<Node>) -> Vec<Node> {
+    let leading_heading = usize::from(matches!(nodes.first(), Some(Node::Heading(_))));
+
+    let end = nodes
+        .iter()
+        .skip(leading_heading)
+        .position(|node| matches!(node, Node::Heading(_)))
+        .map_or(nodes.len(), |position| position + leading_heading);
+
+    nodes.into_iter().take(end).collect()
 }
 
 /// The heading with the given id and everything up to the next heading at the
@@ -731,6 +759,31 @@ mod tests {
                     subsection("B", vec![para("b")])
                 ]
             )]
+        );
+    }
+
+    #[test]
+    fn entries_can_omit_subsections() {
+        let book = book(&[
+            ("Usage", "usage.md", USAGE),
+            ("Untitled", "untitled.md", "Preamble.\n\n## Sub\n\nsub"),
+        ]);
+
+        assert_eq!(
+            assemble_one(
+                &page(r#"[
+                    { heading = "DESCRIPTION", source = ["usage.md", "untitled.md"], subsections = false },
+                    { source = "usage.md#description", subsections = false },
+                ]"#),
+                &book
+            )
+            .unwrap(),
+            vec![
+                // The introductions of a titled and an untitled chapter
+                section("DESCRIPTION", vec![para("Intro."), para("Preamble.")], vec![]),
+                // A fragment's body, without its "Detail" subsection
+                section("Description", vec![para("desc")], vec![]),
+            ]
         );
     }
 

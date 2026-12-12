@@ -62,12 +62,16 @@ pub enum Content {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentEntry {
     /// The source's own headings form the page's sections
-    Bare(SourceRef),
+    Bare {
+        source: SourceRef,
+        subsections: bool,
+    },
 
     /// The heading is given and replaces each source's top-level heading
     Explicit {
         heading: String,
         sources: NonEmpty<SourceRef>,
+        subsections: bool,
     },
 }
 
@@ -165,6 +169,9 @@ pub enum PageProblem {
 
     #[error("a content entry has an empty `source`")]
     EmptySources,
+
+    #[error("a content entry without a `heading` takes a single `source`")]
+    BareSources,
 
     #[error(
         "invalid source {0:?}; expected `path/to/chapter.md` or `path/to/chapter.md#heading-id`"
@@ -278,25 +285,41 @@ fn parse_page(raw: RawPage) -> Result<Page, PageProblem> {
 
 fn parse_entry(raw: RawEntry) -> Result<ContentEntry, PageProblem> {
     match raw {
-        RawEntry::Bare(source) => Ok(ContentEntry::Bare(parse_source(&source)?)),
+        RawEntry::Source(source) => Ok(ContentEntry::Bare {
+            source: parse_source(&source)?,
+            subsections: true,
+        }),
 
-        RawEntry::Explicit(RawExplicit { heading, source }) => {
-            let heading = heading.ok_or(PageProblem::Missing("heading"))?;
-            if heading.trim().is_empty() {
-                return Err(PageProblem::EmptyHeading);
-            }
-
+        RawEntry::Table(RawTable {
+            heading,
+            source,
+            subsections,
+        }) => {
             let sources = source
                 .ok_or(PageProblem::Missing("source"))?
                 .0
                 .iter()
                 .map(|source| parse_source(source))
                 .collect::<Result<Vec<_>, _>>()?;
+            let sources = NonEmpty::from_vec(sources).ok_or(PageProblem::EmptySources)?;
+            let subsections = subsections.unwrap_or(true);
 
-            Ok(ContentEntry::Explicit {
-                heading,
-                sources: NonEmpty::from_vec(sources).ok_or(PageProblem::EmptySources)?,
-            })
+            match heading {
+                // Each bare source would be a section of its own, so an entry
+                // with several of them would just be several entries
+                None if sources.len() > 1 => Err(PageProblem::BareSources),
+                None => Ok(ContentEntry::Bare {
+                    source: sources.head,
+                    subsections,
+                }),
+
+                Some(heading) if heading.trim().is_empty() => Err(PageProblem::EmptyHeading),
+                Some(heading) => Ok(ContentEntry::Explicit {
+                    heading,
+                    sources,
+                    subsections,
+                }),
+            }
         }
     }
 }
@@ -354,20 +377,21 @@ struct RawPage {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawExplicit {
+struct RawTable {
     heading: Option<String>,
     source: Option<OneOrMany>,
+    subsections: Option<bool>,
 }
 
 /// Either `section = 1` or `section = "3p"`
 #[derive(Debug)]
 struct RawSection(String);
 
-/// Either a bare source string or an explicit `{ heading, source }` table
+/// Either a source string or a `{ heading, source, subsections }` table
 #[derive(Debug)]
 enum RawEntry {
-    Bare(String),
-    Explicit(RawExplicit),
+    Source(String),
+    Table(RawTable),
 }
 
 /// Either `source = "a.md"` or `source = ["a.md", "b.md"]`
@@ -417,11 +441,11 @@ impl<'de> Deserialize<'de> for RawEntry {
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(RawEntry::Bare(v.to_string()))
+                Ok(RawEntry::Source(v.to_string()))
             }
 
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                RawExplicit::deserialize(MapAccessDeserializer::new(map)).map(RawEntry::Explicit)
+                RawTable::deserialize(MapAccessDeserializer::new(map)).map(RawEntry::Table)
             }
         }
 
@@ -553,8 +577,9 @@ mod tests {
             description = "universal code formatter"
             content = [
               { heading = "SYNOPSIS", source = "cli/usage.md#synopsis" },
-              { heading = "DESCRIPTION", source = ["intro.md", "cli/usage.md#description"] },
+              { heading = "DESCRIPTION", source = ["intro.md", "cli/usage.md#description"], subsections = false },
               "cli/configuration.md",
+              { source = "cli/usage.md#examples", subsections = false },
             ]
             "#,
         )
@@ -570,6 +595,7 @@ mod tests {
                     ContentEntry::Explicit {
                         heading: "SYNOPSIS".into(),
                         sources: nonempty![source("cli/usage.md", Some("synopsis"))],
+                        subsections: true,
                     },
                     ContentEntry::Explicit {
                         heading: "DESCRIPTION".into(),
@@ -577,8 +603,16 @@ mod tests {
                             source("intro.md", None),
                             source("cli/usage.md", Some("description")),
                         ],
+                        subsections: false,
                     },
-                    ContentEntry::Bare(source("cli/configuration.md", None)),
+                    ContentEntry::Bare {
+                        source: source("cli/configuration.md", None),
+                        subsections: true,
+                    },
+                    ContentEntry::Bare {
+                        source: source("cli/usage.md", Some("examples")),
+                        subsections: false,
+                    },
                 ]),
             }]
         );
@@ -684,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_entries_need_a_heading_and_sources() {
+    fn table_entries_need_sources() {
         let page = |entry: &str| {
             format!(
                 "[[output.madman.page]]\nname = \"f\"\nsection = 1\ndescription = \"d\"\ncontent = [{entry}]"
@@ -692,8 +726,8 @@ mod tests {
         };
 
         assert_eq!(
-            page_problem(&page(r#"{ source = "a.md" }"#)),
-            PageProblem::Missing("heading")
+            page_problem(&page(r#"{ source = ["a.md", "b.md"] }"#)),
+            PageProblem::BareSources
         );
         assert_eq!(
             page_problem(&page(r#"{ heading = " ", source = "a.md" }"#)),

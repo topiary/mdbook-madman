@@ -93,6 +93,18 @@ content = [
 ]
 ```
 
+An entry in table form may also set `subsections = false`, to include
+only the introduction of each source: its title, if it has one, and what
+precedes its first subheading. A table without a `heading` is a bare
+entry, with a single source:
+
+```toml
+content = [
+  { heading = "DESCRIPTION", source = "introduction.md", subsections = false },
+  { source = "cli/usage.md#exit-status", subsections = false },
+]
+```
+
 How a chapter's headings map onto the manpage depends on whether it has a
 *title*: a heading that comes first and is the only one at its level, as
 in a conventional chapter, or in any selected fragment.

@@ -20,6 +20,8 @@ content = [
   { heading = "SYNOPSIS", source = "usage.md#synopsis" },
   { heading = "DESCRIPTION", source = ["README.md", "usage.md#description"] },
   "untitled.md",
+  # Only the chapter's introduction
+  { source = "configuration.md", subsections = false },
 ]
 
 # Free-form: a single bare chapter
