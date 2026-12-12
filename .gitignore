@@ -2,3 +2,4 @@
 /result*
 *.pending-snap
 *.snap.new
+/docs/manpage/man

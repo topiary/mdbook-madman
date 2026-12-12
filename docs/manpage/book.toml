@@ -1,0 +1,25 @@
+# mdbook-madman's own manpage, rendered by itself from the README. The Nix
+# package installs it, setting the version in its footer through the
+# MDBOOK_OUTPUT__MADMAN__SOURCE environment variable.
+
+[book]
+title = "mdbook-madman"
+
+[build]
+build-dir = "man"
+
+[[output.madman.page]]
+name = "mdbook-madman"
+section = 1
+description = "an mdBook renderer for manpages"
+content = [
+  { heading = "DESCRIPTION", source = "README.md", subsections = false },
+  "README.md#installation",
+  "README.md#usage",
+  "README.md#configuration",
+  "README.md#markdown",
+  "README.md#limitations",
+  "README.md#migrating-from-mdbook-man-and-mdbook-manmunge",
+  "README.md#development",
+  "README.md#licence",
+]

@@ -20,6 +20,16 @@
         "aarch64-darwin"
       ];
 
+      # The manpage book's chapter is a symlink to the README, so both are
+      # needed, in their places relative to one another
+      manpageSrc = nixpkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = nixpkgs.lib.fileset.unions [
+          ./README.md
+          ./docs/manpage
+        ];
+      };
+
       forAllSystems =
         f:
         nixpkgs.lib.genAttrs systems (
@@ -50,6 +60,7 @@
     {
       packages = forAllSystems (
         {
+          pkgs,
           craneLib,
           commonArgs,
           cargoArtifacts,
@@ -62,6 +73,31 @@
               inherit cargoArtifacts;
               # Tests are run by the nextest check instead
               doCheck = false;
+
+              # Render the package's own manpage, from the README, with the
+              # renderer just built
+              nativeBuildInputs = [ pkgs.mdbook ];
+              postInstall = ''
+                set -o pipefail
+
+                cp -r ${manpageSrc} manpage
+                chmod -R u+w manpage
+                pushd manpage/docs/manpage
+
+                export MDBOOK_OUTPUT__MADMAN__SOURCE="mdbook-madman ${
+                  (craneLib.crateNameFromCargoToml { cargoToml = ./Cargo.toml; }).version
+                }"
+                export SOURCE_DATE_EPOCH=${toString self.lastModified}
+                PATH="$out/bin:$PATH" mdbook build 2>&1 | tee build.log
+
+                if grep WARN build.log; then
+                  echo "Rendering the manpage produced warnings" >&2
+                  exit 1
+                fi
+
+                install -Dm644 man/mdbook-madman.1 "$out/share/man/man1/mdbook-madman.1"
+                popd
+              '';
             }
           );
           default = mdbook-madman;
@@ -122,6 +158,11 @@
                 for page in fixture.1 fixture.toml.5 fixture-book.7; do
                   test -f "man/$page" || { echo "Missing page: $page" >&2; exit 1; }
                 done
+
+                # The package's own manpage is linted too; Nix compresses it
+                zcat ${
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.default
+                }/share/man/man1/mdbook-madman.1.gz > man/mdbook-madman.1
 
                 for page in man/*; do
                   echo "Linting $page"

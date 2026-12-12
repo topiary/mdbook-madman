@@ -22,6 +22,8 @@ nix profile install github:topiary/mdbook-madman
 ```
 
 mdBook finds the renderer by its name, `mdbook-madman`, on your `PATH`.
+The Nix package also includes a manpage, `mdbook-madman(1)`, rendered from
+this README by `mdbook-madman` itself.
 
 ## Usage
 
