@@ -15,8 +15,11 @@ like this.
 
 .This line starts with a full stop and 'this' with an apostrophe.
 
-A backslash \\ and a [relative link](configuration.md) or an
-[absolute one](https://example.com) keep only their text.
+A backslash \\ and a [relative link](configuration.md), which keeps only
+its text. An [absolute link](https://example.com/docs) gets a numbered
+note, as does a footnote,[^footnote] while <https://example.com> is shown
+as it is. Linking to [the same place](https://example.com/docs) again
+reuses its note.
 Images, like ![this one](logo.png), are described by their alt text.
 
 ### Options
@@ -53,3 +56,5 @@ Images, like ![this one](logo.png), are described by their alt text.
 #### Exit status
 
 Zero on success.
+
+[^footnote]: Footnotes can contain [links](https://example.com/a/rather/long/path/that/will/not/fit/on/one/line) too.

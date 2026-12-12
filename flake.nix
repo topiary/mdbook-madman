@@ -129,7 +129,9 @@
                   # Style notes, such as overlong source lines, are tolerated
                   mandoc -Tlint -Wwarning "$page"
 
-                  groff -t -man -ww -Tutf8 -z "$page" 2> groff.log
+                  # Except for "break" warnings, about lines that can't be
+                  # justified, which long URLs make unavoidable
+                  groff -t -man -ww -Wbreak -Tutf8 -z "$page" 2> groff.log
                   if [ -s groff.log ]; then
                     cat groff.log >&2
                     exit 1

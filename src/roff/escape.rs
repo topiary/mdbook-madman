@@ -6,8 +6,14 @@
 
 /// Escape text for the body of a page, in either fill or no-fill mode
 pub fn text(input: &str) -> String {
+    text_from(input, true)
+}
+
+/// Escape text that will be written mid-line, when `line_start` is false, so
+/// that its first character needn't be guarded
+pub fn text_from(input: &str, line_start: bool) -> String {
     let mut output = String::with_capacity(input.len());
-    let mut line_start = true;
+    let mut line_start = line_start;
 
     for c in input.chars() {
         // A control character at the start of a line would make it a request.
@@ -82,6 +88,11 @@ mod tests {
         assert_eq!(text("'quoted"), r"\&'quoted");
         assert_eq!(text("a\n.b\n'c"), "a\n\\&.b\n\\&'c");
         assert_eq!(text("mid.line's"), "mid.line's");
+    }
+
+    #[test]
+    fn mid_line_text_is_only_guarded_after_newlines() {
+        assert_eq!(text_from(". then\n.next", false), ". then\n\\&.next");
     }
 
     #[test]

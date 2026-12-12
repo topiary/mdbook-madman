@@ -19,14 +19,21 @@
 //!
 //! Because `man(7)` can't return to a section's body after a subsection,
 //! blocks always append to the last subsection when there is one.
+//!
+//! Hyperlinks and footnotes become numbered references to notes, listed under
+//! NOTES: an explicit section of that name, if there is one, or otherwise one
+//! at the end. Numbering follows the order of first reference in the page.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use mdbook_renderer::book::{Book, Chapter};
 
 use crate::config::{Config, Content, ContentEntry, Page, SourceRef};
 use crate::lower::{self, Heading, Node};
-use crate::man::{Block, Date, Document, Section, Subsection, Title};
+use crate::man::{
+    Block, Date, Document, Inline, List, ListItem, ListKind, Section, Subsection, Title,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manpage {
@@ -81,11 +88,14 @@ fn sections(
     options: &lower::Options,
 ) -> Result<Vec<Section>, AssembleError> {
     let mut builder = Builder::default();
+    let mut notes = Notes::default();
 
     match &page.content {
         Content::WholeBook => {
             for chapter in book.chapters() {
-                builder.bare(&chapter.name, lower::lower(&chapter.content, options));
+                let lowered = lower::lower(&chapter.content, options);
+                let nodes = notes.resolve(lowered.nodes, &Scope::new(chapter, &lowered.footnotes));
+                builder.bare(&chapter.name, nodes);
             }
         }
 
@@ -93,14 +103,18 @@ fn sections(
             for entry in entries {
                 match entry {
                     ContentEntry::Bare(source) => {
-                        let (chapter, nodes) = resolve(page, book, source, options)?;
+                        let (chapter, lowered) = resolve(page, book, source, options)?;
+                        let nodes =
+                            notes.resolve(lowered.nodes, &Scope::new(chapter, &lowered.footnotes));
                         builder.bare(&chapter.name, nodes);
                     }
 
                     ContentEntry::Explicit { heading, sources } => {
                         builder.open_section(heading);
                         for source in sources {
-                            let (_, nodes) = resolve(page, book, source, options)?;
+                            let (chapter, lowered) = resolve(page, book, source, options)?;
+                            let nodes = notes
+                                .resolve(lowered.nodes, &Scope::new(chapter, &lowered.footnotes));
                             builder.explicit(nodes);
                         }
                     }
@@ -109,16 +123,20 @@ fn sections(
         }
     }
 
+    if let Some(list) = notes.into_list() {
+        builder.notes(list);
+    }
+
     Ok(builder.finish())
 }
 
-/// Find a source's chapter and lower the selected part of it
+/// Find a source's chapter and lower it, keeping only the selected nodes
 fn resolve<'b>(
     page: &Page,
     book: &'b Book,
     source: &SourceRef,
     options: &lower::Options,
-) -> Result<(&'b Chapter, Vec<Node>), AssembleError> {
+) -> Result<(&'b Chapter, lower::Chapter), AssembleError> {
     let wanted = source.chapter.strip_prefix(".").unwrap_or(&source.chapter);
 
     // SUMMARY.md may name a README, which mdBook renames to index.md
@@ -132,18 +150,18 @@ fn resolve<'b>(
             chapter: source.chapter.clone(),
         })?;
 
-    let nodes = lower::lower(&chapter.content, options);
+    let mut lowered = lower::lower(&chapter.content, options);
 
-    let nodes = match &source.fragment {
-        None => nodes,
-        Some(id) => select(nodes, id.as_str()).ok_or_else(|| AssembleError::UnknownFragment {
-            page: page.to_string(),
-            chapter: source.chapter.clone(),
-            id: id.as_str().to_string(),
-        })?,
-    };
+    if let Some(id) = &source.fragment {
+        lowered.nodes =
+            select(lowered.nodes, id.as_str()).ok_or_else(|| AssembleError::UnknownFragment {
+                page: page.to_string(),
+                chapter: source.chapter.clone(),
+                id: id.as_str().to_string(),
+            })?;
+    }
 
-    Ok((chapter, nodes))
+    Ok((chapter, lowered))
 }
 
 /// The heading with the given id and everything up to the next heading at the
@@ -275,6 +293,28 @@ impl Builder {
         }
     }
 
+    /// Add the notes to an explicit NOTES section, if there is one, or else
+    /// to a new one at the end
+    fn notes(&mut self, list: Block) {
+        match self
+            .sections
+            .iter()
+            .rposition(|section| section.heading.eq_ignore_ascii_case("notes"))
+        {
+            Some(idx) => {
+                let section = &mut self.sections[idx];
+                match section.subsections.last_mut() {
+                    Some(subsection) => subsection.blocks.push(list),
+                    None => section.blocks.push(list),
+                }
+            }
+            None => {
+                self.open_section("NOTES");
+                self.push(list);
+            }
+        }
+    }
+
     fn finish(self) -> Vec<Section> {
         // A heading with nothing beneath it, such as a chapter title directly
         // followed by another chapter, renders as a stray line
@@ -288,6 +328,190 @@ impl Builder {
                 keep
             })
             .collect()
+    }
+}
+
+/// Where a source's footnote labels are defined
+struct Scope<'s> {
+    chapter: &'s Path,
+    footnotes: &'s HashMap<String, Vec<Block>>,
+}
+
+impl<'s> Scope<'s> {
+    fn new(chapter: &'s Chapter, footnotes: &'s HashMap<String, Vec<Block>>) -> Self {
+        Self {
+            // Only drafts lack a path, and they can't be sources
+            chapter: chapter.path.as_deref().unwrap_or(Path::new("")),
+            footnotes,
+        }
+    }
+}
+
+/// A page's notes, numbered from 1 in order of first reference
+#[derive(Debug, Default)]
+struct Notes {
+    entries: Vec<Vec<Block>>,
+    urls: HashMap<String, usize>,
+
+    /// Footnote labels are only unique within a chapter
+    footnotes: HashMap<(PathBuf, String), usize>,
+}
+
+impl Notes {
+    /// Replace links and footnotes with references to notes
+    fn resolve(&mut self, nodes: Vec<Node>, scope: &Scope) -> Vec<Node> {
+        nodes
+            .into_iter()
+            .map(|node| match node {
+                Node::Block(block) => Node::Block(self.block(block, scope)),
+                heading => heading,
+            })
+            .collect()
+    }
+
+    fn blocks(&mut self, blocks: Vec<Block>, scope: &Scope) -> Vec<Block> {
+        blocks
+            .into_iter()
+            .map(|block| self.block(block, scope))
+            .collect()
+    }
+
+    fn block(&mut self, block: Block, scope: &Scope) -> Block {
+        match block {
+            Block::Paragraph(inlines) => Block::Paragraph(self.inlines(inlines, scope)),
+
+            Block::List(List { kind, items }) => Block::List(List {
+                kind,
+                items: items
+                    .into_iter()
+                    .map(|item| ListItem {
+                        task: item.task,
+                        blocks: self.blocks(item.blocks, scope),
+                    })
+                    .collect(),
+            }),
+
+            Block::DefinitionList(definitions) => Block::DefinitionList(
+                definitions
+                    .into_iter()
+                    .map(|definition| crate::man::Definition {
+                        term: self.inlines(definition.term, scope),
+                        body: self.blocks(definition.body, scope),
+                    })
+                    .collect(),
+            ),
+
+            Block::Table(table) => Block::Table(crate::man::Table {
+                columns: table.columns,
+                header: table
+                    .header
+                    .into_iter()
+                    .map(|cell| self.inlines(cell, scope))
+                    .collect(),
+                rows: table
+                    .rows
+                    .into_iter()
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|cell| self.inlines(cell, scope))
+                            .collect()
+                    })
+                    .collect(),
+            }),
+
+            Block::Quote(blocks) => Block::Quote(self.blocks(blocks, scope)),
+
+            Block::Admonition { kind, blocks } => Block::Admonition {
+                kind,
+                blocks: self.blocks(blocks, scope),
+            },
+
+            block @ (Block::LeadIn(_) | Block::Code(_)) => block,
+        }
+    }
+
+    fn inlines(&mut self, inlines: Vec<Inline>, scope: &Scope) -> Vec<Inline> {
+        let mut out = Vec::with_capacity(inlines.len());
+
+        for inline in inlines {
+            match inline {
+                Inline::Link { content, url } => {
+                    for inline in self.inlines(content, scope) {
+                        push_merged(&mut out, inline);
+                    }
+                    out.push(Inline::NoteRef(self.url(url)));
+                }
+
+                Inline::Footnote(label) => match scope.footnotes.get(&label) {
+                    Some(definition) => {
+                        out.push(Inline::NoteRef(self.footnote(scope, label, definition)))
+                    }
+                    // pulldown-cmark only emits references to defined footnotes
+                    None => out.push(Inline::Text(format!("[^{label}]"))),
+                },
+
+                Inline::Emphasis(children) => {
+                    out.push(Inline::Emphasis(self.inlines(children, scope)))
+                }
+                Inline::Strong(children) => out.push(Inline::Strong(self.inlines(children, scope))),
+
+                inline => push_merged(&mut out, inline),
+            }
+        }
+
+        out
+    }
+
+    fn url(&mut self, url: String) -> usize {
+        if let Some(&number) = self.urls.get(&url) {
+            return number;
+        }
+
+        self.entries
+            .push(vec![Block::Paragraph(vec![Inline::Url(url.clone())])]);
+        let number = self.entries.len();
+        self.urls.insert(url, number);
+        number
+    }
+
+    fn footnote(&mut self, scope: &Scope, label: String, definition: &[Block]) -> usize {
+        let key = (scope.chapter.to_path_buf(), label);
+        if let Some(&number) = self.footnotes.get(&key) {
+            return number;
+        }
+
+        // Numbered before its content is resolved, so that it precedes any
+        // notes it refers to, and so that it may refer to itself
+        self.entries.push(Vec::new());
+        let number = self.entries.len();
+        self.footnotes.insert(key, number);
+
+        self.entries[number - 1] = self.blocks(definition.to_vec(), scope);
+        number
+    }
+
+    fn into_list(self) -> Option<Block> {
+        if self.entries.is_empty() {
+            return None;
+        }
+
+        Some(Block::List(List {
+            kind: ListKind::Ordered { start: 1 },
+            items: self
+                .entries
+                .into_iter()
+                .map(|blocks| ListItem { task: None, blocks })
+                .collect(),
+        }))
+    }
+}
+
+/// Push an inline, merging adjacent text, as when a link's content is
+/// spliced into its surroundings
+fn push_merged(out: &mut Vec<Inline>, inline: Inline) {
+    match (out.last_mut(), inline) {
+        (Some(Inline::Text(last)), Inline::Text(text)) => last.push_str(&text),
+        (_, inline) => out.push(inline),
     }
 }
 
@@ -551,6 +775,151 @@ mod tests {
                 chapter: "usage.md".into(),
                 id: "nope".into(),
             })
+        );
+    }
+
+    fn notes(urls_and_footnotes: Vec<Vec<Block>>) -> Block {
+        Block::List(List {
+            kind: ListKind::Ordered { start: 1 },
+            items: urls_and_footnotes
+                .into_iter()
+                .map(|blocks| ListItem { task: None, blocks })
+                .collect(),
+        })
+    }
+
+    fn url(url: &str) -> Vec<Block> {
+        vec![Block::Paragraph(vec![Inline::Url(url.into())])]
+    }
+
+    fn text(text: &str) -> Inline {
+        Inline::Text(text.into())
+    }
+
+    #[test]
+    fn links_and_footnotes_become_numbered_notes() {
+        let book = book(&[
+            (
+                "One",
+                "one.md",
+                "# One\n\n[A](https://a.example)[^n] and [B](https://b.example).\n\n[^n]: Note [C](https://c.example).",
+            ),
+            (
+                "Two",
+                "two.md",
+                "# Two\n\n[A again](https://a.example)[^n].\n\n[^n]: Another note.",
+            ),
+        ]);
+
+        assert_eq!(
+            assemble_one("", &book).unwrap(),
+            vec![
+                section(
+                    "One",
+                    vec![Block::Paragraph(vec![
+                        text("A"),
+                        Inline::NoteRef(1),
+                        // The footnote is numbered before the link within it
+                        Inline::NoteRef(2),
+                        text(" and B"),
+                        Inline::NoteRef(4),
+                        text("."),
+                    ])],
+                    vec![]
+                ),
+                section(
+                    "Two",
+                    vec![Block::Paragraph(vec![
+                        // The same URL keeps its number
+                        text("A again"),
+                        Inline::NoteRef(1),
+                        // The same label in another chapter is a different footnote
+                        Inline::NoteRef(5),
+                        text("."),
+                    ])],
+                    vec![]
+                ),
+                section(
+                    "NOTES",
+                    vec![notes(vec![
+                        url("https://a.example"),
+                        vec![Block::Paragraph(vec![
+                            text("Note C"),
+                            Inline::NoteRef(3),
+                            text(".")
+                        ])],
+                        url("https://c.example"),
+                        url("https://b.example"),
+                        vec![para("Another note.")],
+                    ])],
+                    vec![]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn notes_outside_a_fragment_are_not_numbered() {
+        let book = book(&[(
+            "One",
+            "one.md",
+            "# One\n\n[Out](https://out.example)\n\n## In\n\n[In](https://in.example)",
+        )]);
+
+        let sections = assemble_one(&page(r#"["one.md#in"]"#), &book).unwrap();
+        assert_eq!(
+            sections.last().unwrap(),
+            &section(
+                "NOTES",
+                vec![notes(vec![url("https://in.example")])],
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn notes_append_to_an_explicit_notes_section() {
+        let book = book(&[
+            ("Body", "body.md", "# Body\n\n[Link](https://example.com)"),
+            ("Notes", "notes.md", "# Notes\n\nSee also the following."),
+            ("After", "after.md", "# After\n\nThe end."),
+        ]);
+
+        let sections = assemble_one(
+            &page(r#"["body.md", { heading = "NOTES", source = "notes.md" }, "after.md"]"#),
+            &book,
+        )
+        .unwrap();
+
+        assert_eq!(
+            sections[1],
+            section(
+                "NOTES",
+                vec![
+                    para("See also the following."),
+                    notes(vec![url("https://example.com")])
+                ],
+                vec![]
+            )
+        );
+        assert_eq!(sections.len(), 3);
+    }
+
+    #[test]
+    fn self_referential_footnotes_terminate() {
+        let book = book(&[("One", "one.md", "# One\n\nA[^n]\n\n[^n]: See[^n].")]);
+
+        assert_eq!(
+            assemble_one("", &book).unwrap()[1],
+            section(
+                "NOTES",
+                vec![notes(vec![vec![Block::Paragraph(vec![
+                    text("See"),
+                    Inline::NoteRef(1),
+                    text(".")
+                ])]])],
+                vec![]
+            )
         );
     }
 

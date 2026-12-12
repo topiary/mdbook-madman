@@ -329,7 +329,10 @@ impl Writer {
     fn inlines(&mut self, inlines: &[Inline], style: Style) {
         for inline in inlines {
             match inline {
-                Inline::Text(text) => self.out.push_str(&escape::text(text)),
+                Inline::Text(text) => {
+                    let line_start = self.out.is_empty() || self.out.ends_with('\n');
+                    self.out.push_str(&escape::text_from(text, line_start));
+                }
 
                 Inline::Emphasis(children) => self.styled(
                     children,
@@ -366,6 +369,14 @@ impl Writer {
                 Inline::HardBreak => self.request("br", &[]),
 
                 Inline::Image { alt } => self.out.push_str(&escape::text(&image_description(alt))),
+
+                Inline::Url(url) => self.out.push_str(&url_text(url)),
+
+                Inline::NoteRef(number) => self.out.push_str(&format!("[{number}]")),
+
+                // These are resolved into note references during assembly
+                Inline::Link { content, .. } => self.inlines(content, style),
+                Inline::Footnote(label) => self.out.push_str(&escape::text(&format!("[^{label}]"))),
             }
         }
     }
@@ -441,6 +452,24 @@ impl Tag {
     }
 }
 
+/// A URL that won't be hyphenated (\%) but may break after any slash past
+/// its scheme (\:), as a long URL might not otherwise fit on a line
+fn url_text(url: &str) -> String {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), url),
+    };
+
+    // Nothing after the leading \% can start a line, so needs no guard
+    let breakable = rest
+        .split('/')
+        .map(|segment| escape::text_from(segment, false))
+        .collect::<Vec<_>>()
+        .join("/\\:");
+
+    format!("\\%{}{breakable}", escape::text_from(&scheme, false))
+}
+
 /// A cell's width in characters, as rendered
 fn display_width(cell: &[Inline]) -> usize {
     cell.iter()
@@ -449,6 +478,10 @@ fn display_width(cell: &[Inline]) -> usize {
             Inline::Emphasis(children) | Inline::Strong(children) => display_width(children),
             Inline::SoftBreak | Inline::HardBreak => 1,
             Inline::Image { alt } => image_description(alt).chars().count(),
+            Inline::Url(url) => url.chars().count(),
+            Inline::NoteRef(number) => number.to_string().len() + 2,
+            Inline::Link { content, .. } => display_width(content),
+            Inline::Footnote(label) => label.chars().count() + 3,
         })
         .sum()
 }
@@ -603,6 +636,17 @@ mod tests {
             text(" or "),
             Inline::Image { alt: String::new() },
         ])]), @"See [image: the logo] or [image]");
+    }
+
+    #[test]
+    fn urls_and_note_references() {
+        assert_snapshot!(body(vec![para(vec![
+            text("See "),
+            Inline::Url("https://example.com/a-b/.well-known".into()),
+            text(" and the docs"),
+            Inline::NoteRef(2),
+            text("."),
+        ])]), @r"See \%https://example.com/\:a\-b/\:.well\-known and the docs[2].");
     }
 
     #[test]

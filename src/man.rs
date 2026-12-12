@@ -166,6 +166,23 @@ pub enum Inline {
     Image {
         alt: String,
     },
+
+    /// A URL, shown as it is
+    Url(String),
+
+    /// A reference, by number, to the page's notes
+    NoteRef(usize),
+
+    /// A hyperlink, which assembly resolves into its content and a reference
+    /// to a note with its URL
+    Link {
+        content: Vec<Inline>,
+        url: String,
+    },
+
+    /// A footnote reference, by its label within the chapter, which assembly
+    /// resolves into a reference to a note with its definition
+    Footnote(String),
 }
 
 /// How an image is described, by its alternative text

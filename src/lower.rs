@@ -14,7 +14,7 @@ mod ids;
 use std::collections::HashMap;
 use std::iter::Peekable;
 
-use mdbook_markdown::pulldown_cmark::{self, BlockQuoteKind, Event, Tag, TagEnd};
+use mdbook_markdown::pulldown_cmark::{self, BlockQuoteKind, Event, LinkType, Tag, TagEnd};
 use mdbook_markdown::{MarkdownOptions, new_cmark_parser};
 use mdbook_renderer::config::Config as BookConfig;
 
@@ -24,6 +24,15 @@ use crate::man::{
     Task, image_description,
 };
 use ids::IdGenerator;
+
+/// A lowered chapter
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chapter {
+    pub nodes: Vec<Node>,
+
+    /// Footnote definitions, by label, wherever they appear in the chapter
+    pub footnotes: HashMap<String, Vec<Block>>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
@@ -78,15 +87,20 @@ impl Options {
     }
 }
 
-pub fn lower(content: &str, options: &Options) -> Vec<Node> {
+pub fn lower(content: &str, options: &Options) -> Chapter {
     let mut lowerer = Lowerer {
         events: new_cmark_parser(content, &options.markdown()).peekable(),
         ids: IdGenerator::default(),
         options,
         task: None,
+        footnotes: HashMap::new(),
     };
 
-    lowerer.nodes(Until::Input)
+    let nodes = lowerer.nodes(Until::Input);
+    Chapter {
+        nodes,
+        footnotes: lowerer.footnotes,
+    }
 }
 
 /// A recursive descent over pulldown-cmark's event stream, where each method
@@ -98,6 +112,8 @@ struct Lowerer<'a, 'o, I: Iterator<Item = Event<'a>>> {
 
     /// A task list marker, seen in a list item's content, for the item to claim
     task: Option<Task>,
+
+    footnotes: HashMap<String, Vec<Block>>,
 }
 
 impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
@@ -249,9 +265,9 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
 
             Tag::Table(alignments) => Block::Table(self.table(alignments)),
 
-            Tag::FootnoteDefinition(_) => {
-                log::warn!("Skipping footnote definition: not yet supported");
-                self.skip(TagEnd::FootnoteDefinition);
+            Tag::FootnoteDefinition(label) => {
+                let blocks = self.blocks(Until::End(TagEnd::FootnoteDefinition));
+                self.footnotes.insert(label.into_string(), blocks);
                 return None;
             }
 
@@ -319,13 +335,40 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
             Event::Start(Tag::Strong) => out.push(Inline::Strong(self.inlines(TagEnd::Strong))),
 
             // Formatting without a manpage equivalent keeps its content
-            Event::Start(
-                tag @ (Tag::Strikethrough | Tag::Superscript | Tag::Subscript | Tag::Link { .. }),
-            ) => {
+            Event::Start(tag @ (Tag::Strikethrough | Tag::Superscript | Tag::Subscript)) => {
                 for inline in self.inlines(tag.to_end()) {
                     match inline {
                         Inline::Text(text) => push_text(out, &text),
                         inline => out.push(inline),
+                    }
+                }
+            }
+
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) => {
+                let content = self.inlines(TagEnd::Link);
+
+                if matches!(link_type, LinkType::Autolink | LinkType::Email)
+                    || display_text(&content) == *dest_url
+                {
+                    // The URL is already the content, so there's no need for a note
+                    out.push(Inline::Url(dest_url.into_string()));
+                } else if is_absolute(&dest_url) {
+                    out.push(Inline::Link {
+                        content,
+                        url: dest_url.into_string(),
+                    });
+                } else {
+                    // A link within the book can't be followed from a manpage
+                    log::debug!("Keeping only the text of the link to {dest_url}");
+                    for inline in content {
+                        match inline {
+                            Inline::Text(text) => push_text(out, &text),
+                            inline => out.push(inline),
+                        }
                     }
                 }
             }
@@ -349,9 +392,7 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
                 self.task = Some(if done { Task::Done } else { Task::Todo });
             }
 
-            Event::FootnoteReference(label) => {
-                log::warn!("Skipping footnote reference [^{label}]: not yet supported");
-            }
+            Event::FootnoteReference(label) => out.push(Inline::Footnote(label.into_string())),
 
             Event::InlineHtml(_) | Event::Html(_) => log::debug!("Skipping inline HTML"),
 
@@ -452,6 +493,17 @@ impl<'a, I: Iterator<Item = Event<'a>>> Lowerer<'a, '_, I> {
 
         definitions
     }
+}
+
+/// Whether a URL has a scheme, as opposed to being relative to the book
+fn is_absolute(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 /// Where a sequence of nodes ends
@@ -578,6 +630,10 @@ fn single_line(inlines: Vec<Inline>) -> Vec<Inline> {
             Inline::Text(text) => push_text(&mut out, &text),
             Inline::Emphasis(children) => out.push(Inline::Emphasis(single_line(children))),
             Inline::Strong(children) => out.push(Inline::Strong(single_line(children))),
+            Inline::Link { content, url } => out.push(Inline::Link {
+                content: single_line(content),
+                url,
+            }),
             inline => out.push(inline),
         }
     }
@@ -608,6 +664,9 @@ fn flatten(inlines: &[Inline], image: &dyn Fn(&str) -> String) -> String {
             }
             Inline::SoftBreak | Inline::HardBreak => text.push(' '),
             Inline::Image { alt } => text.push_str(&image(alt)),
+            Inline::Url(url) => text.push_str(url),
+            Inline::Link { content, .. } => text.push_str(&flatten(content, image)),
+            Inline::Footnote(_) | Inline::NoteRef(_) => {}
         }
     }
 
@@ -624,7 +683,7 @@ mod tests {
     }
 
     fn lower_default(content: &str) -> Vec<Node> {
-        lower(content, &default_options())
+        lower(content, &default_options()).nodes
     }
 
     fn heading(level: u8, id: &str, text: &str) -> Node {
@@ -737,7 +796,7 @@ mod tests {
     #[test]
     fn inline_formatting() {
         assert_eq!(
-            lower_default("a *b **c** `d`* ~~e~~ [f](https://example.com) g"),
+            lower_default("a *b **c** `d`* ~~e~~ g"),
             vec![block(para(vec![
                 text("a "),
                 Inline::Emphasis(vec![
@@ -746,7 +805,7 @@ mod tests {
                     text(" "),
                     Inline::Code("d".into()),
                 ]),
-                text(" e f g"),
+                text(" e g"),
             ]))]
         );
     }
@@ -790,7 +849,7 @@ mod tests {
         };
 
         assert_eq!(
-            lower("![alt](i.png)\n\na ![alt](i.png) b", &options),
+            lower("![alt](i.png)\n\na ![alt](i.png) b", &options).nodes,
             vec![block(para(vec![text("a  b")]))]
         );
     }
@@ -998,9 +1057,71 @@ mod tests {
     }
 
     #[test]
+    fn links() {
+        assert_eq!(
+            lower_default(
+                "<https://a.example> <me@example.com> [https://b.example](https://b.example) \
+                 [*c*](https://c.example) [d](d.md#x) [e](#e) [f](mailto:f@example.com)"
+            ),
+            vec![block(para(vec![
+                Inline::Url("https://a.example".into()),
+                text(" "),
+                Inline::Url("me@example.com".into()),
+                text(" "),
+                Inline::Url("https://b.example".into()),
+                text(" "),
+                Inline::Link {
+                    content: vec![Inline::Emphasis(vec![text("c")])],
+                    url: "https://c.example".into(),
+                },
+                text(" d e "),
+                Inline::Link {
+                    content: vec![text("f")],
+                    url: "mailto:f@example.com".into(),
+                },
+            ]))]
+        );
+    }
+
+    #[test]
+    fn footnotes() {
+        let chapter = lower("A[^n].\n\n[^n]: The *note*.", &default_options());
+
+        assert_eq!(
+            chapter.nodes,
+            vec![block(para(vec![
+                text("A"),
+                Inline::Footnote("n".into()),
+                text("."),
+            ]))]
+        );
+        assert_eq!(
+            chapter.footnotes,
+            HashMap::from([(
+                "n".to_string(),
+                vec![para(vec![
+                    text("The "),
+                    Inline::Emphasis(vec![text("note")]),
+                    text(".")
+                ])]
+            )])
+        );
+    }
+
+    #[test]
+    fn absolute_urls_have_schemes() {
+        for url in ["https://x", "mailto:a@b", "git+ssh://x"] {
+            assert!(is_absolute(url), "{url}");
+        }
+        for url in ["x.md", "../x.md#y", "#frag", "/root", "1st:thing"] {
+            assert!(!is_absolute(url), "{url}");
+        }
+    }
+
+    #[test]
     fn unsupported_blocks_are_skipped() {
         assert_eq!(
-            lower_default("Text[^1]\n\n[^1]: Note\n\n---\n\nEnd"),
+            lower_default("Text\n\n---\n\nEnd"),
             vec![
                 block(para(vec![text("Text")])),
                 block(para(vec![text("End")])),
