@@ -1,9 +1,13 @@
 [package]
 name = "mdbook-madman"
+description = "An mdBook renderer for manpages"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/topiary/mdbook-madman"
+keywords = ["mdbook", "manpage", "man", "roff"]
+categories = ["command-line-utilities", "text-processing"]
 authors = ["Tweag"]
 
 [dependencies]
